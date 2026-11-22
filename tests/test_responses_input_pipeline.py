@@ -15,11 +15,13 @@ class _FakeCache:
     def __init__(self, items: list[dict] | None, *, latest_items: list[dict] | None = None) -> None:
         self._items = items
         self._latest_items = latest_items
+        self.latest_thread_ids: list[str | None] = []
 
     def get(self, session_key: str, previous_response_id: str) -> list | None:
         return self._items
 
-    def latest(self, session_key: str) -> list | None:
+    def latest(self, session_key: str, *, thread_id: str | None = None) -> list | None:
+        self.latest_thread_ids.append(thread_id)
         return self._latest_items
 
 
@@ -72,7 +74,9 @@ def test_expand_cached_responses_input_falls_back_to_latest_session_snapshot():
         delta_input=delta,
         expand_enabled=True,
         context="turn",
+        thread_id="thread-parent",
     )
+    assert cache.latest_thread_ids == ["thread-parent"]
     assert expanded[0]["content"] == "real task"
     assert expanded[1]["name"] == "exec_command"
     assert expanded[-1]["call_id"] == "call_1"

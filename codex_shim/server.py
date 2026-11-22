@@ -112,7 +112,13 @@ from .cursor_passthrough import (
     resolve_cursor_workspace,
 )
 from .catalog import sort_catalog_entries
-from .chatgpt_conversation_cache import ChatgptConversationCache, session_key_from_headers, thread_id_from_headers
+from .chatgpt_conversation_cache import (
+    CacheScope,
+    ChatgptConversationCache,
+    cache_scope_from_headers,
+    session_key_from_headers,
+    thread_id_from_headers,
+)
 from .continuation_policy import (
     ContinuationRoute,
     ContinuationSurface,
@@ -331,6 +337,9 @@ class ShimServer:
 
     def _session_key(self, request: web.Request) -> str:
         return session_key_from_headers(request.headers)
+
+    def _cache_scope(self, request: web.Request) -> CacheScope:
+        return cache_scope_from_headers(request.headers)
 
     async def _compaction_acquire_chatgpt_lock(self, request: CompactionRequest) -> asyncio.Lock:
         return self._chatgpt_compaction_lock(request.session_key)
@@ -1436,7 +1445,7 @@ class ShimServer:
         )
         upstream_url = responses_websocket_url(route.base_url)
         source = f"byok-openai-responses-ws:{route.slug}"
-        session_key = self._session_key(request)
+        scope = self._cache_scope(request)
         collector = ChatgptPassthroughResponseCollector(forwarded)
         custom_call_ids: set[str] = set()
 
@@ -1492,7 +1501,7 @@ class ShimServer:
             items = self._build_turn_cache_items(request, raw_body, collector.output_items())
             if items:
                 await self._store_chatgpt_passthrough_conversation_async(
-                    session_key,
+                    scope,
                     collector.response_id,
                     items,
                 )
@@ -1505,7 +1514,7 @@ class ShimServer:
         payload: dict[str, Any],
         target: _WsPassthroughTarget,
     ) -> bool:
-        session_key = self._session_key(request)
+        scope = self._cache_scope(request)
         raw_body = {k: v for k, v in payload.items() if k != "type"}
         headers = chatgpt_passthrough_ws_upstream_headers(
             request.headers,
@@ -1537,7 +1546,7 @@ class ShimServer:
         for attempt in range(2):
             forwarded = self._prepare_chatgpt_passthrough_body_ws(
                 raw_body,
-                session_key=session_key,
+                scope=scope,
                 upstream_connection_reused=connection_reused,
                 last_upstream_chained_response_id=passthrough.last_upstream_chained_response_id(upstream_url),
                 force_expand=force_expand,
@@ -1666,7 +1675,7 @@ class ShimServer:
             items = self._build_turn_cache_items(request, raw_body, collector.output_items())
             if items:
                 await self._store_chatgpt_passthrough_conversation_async(
-                    session_key,
+                    scope,
                     collector.response_id,
                     items,
                     terminal=True,
@@ -1682,10 +1691,10 @@ class ShimServer:
         *,
         http_session: ClientSession,
     ) -> None:
-        session_key = self._session_key(request)
+        scope = self._cache_scope(request)
         await self._invalidate_chatgpt_ws_native_chains(thread_id=thread_id_from_headers(request.headers))
         raw_body = {k: v for k, v in payload.items() if k != "type"}
-        forwarded = self._prepare_chatgpt_passthrough_body_http(raw_body, session_key=session_key)
+        forwarded = self._prepare_chatgpt_passthrough_body_http(raw_body, scope=scope)
         forwarded["model"] = target.upstream_model
         forwarded["stream"] = True
         headers = _chatgpt_passthrough_upstream_headers(
@@ -1730,7 +1739,7 @@ class ShimServer:
                 return
             items = self._build_turn_cache_items(request, raw_body, output)
             if items:
-                self._store_chatgpt_passthrough_conversation(session_key, response_id, items, terminal=terminal)
+                self._store_chatgpt_passthrough_conversation(scope, response_id, items, terminal=terminal)
 
         try:
             await _relay_sse_response_to_ws(
@@ -2485,6 +2494,7 @@ class ShimServer:
             body,
             cache=self._chatgpt_conversation_cache,
             session_key=self._session_key(request),
+            thread_id=self._cache_scope(request).thread_id,
             expand_enabled=expand,
             context=context,
             strip_previous_response_id=expand,
@@ -2504,6 +2514,7 @@ class ShimServer:
         repaired, _warnings = prepare_responses_input_items(
             cache=self._chatgpt_conversation_cache,
             session_key=self._session_key(request),
+            thread_id=self._cache_scope(request).thread_id,
             previous_response_id=body.get("previous_response_id"),
             input_items=stripped_input,
             expand_enabled=True,
@@ -2515,14 +2526,15 @@ class ShimServer:
         self,
         body: dict[str, Any],
         *,
-        session_key: str,
+        scope: CacheScope,
         context: str = "turn",
     ) -> dict[str, Any]:
         sanitized = _sanitize_chatgpt_passthrough_body(body, strip_previous_response_id=False)
         return apply_responses_input_pipeline_to_body(
             sanitized,
             cache=self._chatgpt_conversation_cache,
-            session_key=session_key,
+            session_key=scope.session_key,
+            thread_id=scope.thread_id,
             expand_enabled=True,
             context=context,
             strip_previous_response_id=True,
@@ -2532,7 +2544,7 @@ class ShimServer:
         self,
         body: dict[str, Any],
         *,
-        session_key: str,
+        scope: CacheScope,
         upstream_connection_reused: bool,
         last_upstream_chained_response_id: str | None = None,
         force_expand: bool = False,
@@ -2559,7 +2571,8 @@ class ShimServer:
         return apply_responses_input_pipeline_to_body(
             sanitized,
             cache=self._chatgpt_conversation_cache,
-            session_key=session_key,
+            session_key=scope.session_key,
+            thread_id=scope.thread_id,
             expand_enabled=expand,
             context=context,
             strip_previous_response_id=expand,
@@ -2577,6 +2590,7 @@ class ShimServer:
             raw_body,
             cache=self._chatgpt_conversation_cache,
             session_key=self._session_key(request),
+            thread_id=self._cache_scope(request).thread_id,
             expand_enabled=True,
             context="turn",
             strip_previous_response_id=True,
@@ -2596,26 +2610,7 @@ class ShimServer:
 
     def _store_chatgpt_passthrough_conversation(
         self,
-        session_key: str,
-        response_id: str | None,
-        items: list[Any],
-        *,
-        terminal: bool = True,
-    ) -> None:
-        if not response_id or not items:
-            return
-        try:
-            self._chatgpt_conversation_cache.put(session_key, response_id, items, terminal=terminal)
-        except Exception as exc:
-            print(
-                f"[chatgpt-cache] store failed session={session_key} "
-                f"response_id={response_id} terminal={terminal} err={exc}",
-                flush=True,
-            )
-
-    async def _store_chatgpt_passthrough_conversation_async(
-        self,
-        session_key: str,
+        scope: CacheScope,
         response_id: str | None,
         items: list[Any],
         *,
@@ -2625,17 +2620,28 @@ class ShimServer:
             return
         try:
             self._chatgpt_conversation_cache.put(
-                session_key,
+                scope.session_key,
                 response_id,
                 items,
                 terminal=terminal,
+                thread_id=scope.thread_id,
             )
         except Exception as exc:
             print(
-                f"[chatgpt-cache] store failed session={session_key} "
+                f"[chatgpt-cache] store failed session={scope.session_key} thread={scope.thread_id} "
                 f"response_id={response_id} terminal={terminal} err={exc}",
                 flush=True,
             )
+
+    async def _store_chatgpt_passthrough_conversation_async(
+        self,
+        scope: CacheScope,
+        response_id: str | None,
+        items: list[Any],
+        *,
+        terminal: bool = True,
+    ) -> None:
+        self._store_chatgpt_passthrough_conversation(scope, response_id, items, terminal=terminal)
 
     def _store_responses_turn_conversation(
         self,
@@ -2650,7 +2656,7 @@ class ShimServer:
         if not items:
             return
         self._store_chatgpt_passthrough_conversation(
-            self._session_key(request),
+            self._cache_scope(request),
             response_id,
             items,
         )
@@ -2705,10 +2711,10 @@ class ShimServer:
                 if fallback is not None:
                     return fallback
             raise web.HTTPUnauthorized(text="auth.json has no access_token")
-        session_key = self._session_key(request)
+        scope = self._cache_scope(request)
         await self._invalidate_chatgpt_ws_native_chains(thread_id=thread_id_from_headers(request.headers))
         raw_body = body
-        forwarded = self._prepare_chatgpt_passthrough_body_http(body, session_key=session_key)
+        forwarded = self._prepare_chatgpt_passthrough_body_http(body, scope=scope)
         if collect_stream:
             forwarded["stream"] = True
         forwarded["model"] = upstream_model or CHATGPT_MODEL_SLUG
@@ -2811,7 +2817,7 @@ class ShimServer:
                             )
                             if cache_items:
                                 await self._store_chatgpt_passthrough_conversation_async(
-                                    session_key,
+                                    scope,
                                     collector.response_id,
                                     cache_items,
                                     terminal=True,
@@ -2867,7 +2873,7 @@ class ShimServer:
                         cache_items = self._build_turn_cache_items(request, raw_body, output)
                         if cache_items:
                             await self._store_chatgpt_passthrough_conversation_async(
-                                session_key,
+                                scope,
                                 response_id,
                                 cache_items,
                                 terminal=True,
@@ -3003,7 +3009,7 @@ class ShimServer:
                         cache_items = self._build_turn_cache_items(request, raw_body, collector.output_items())
                         if cache_items:
                             await self._store_chatgpt_passthrough_conversation_async(
-                                session_key,
+                                scope,
                                 collector.response_id,
                                 cache_items,
                                 terminal=True,
@@ -3074,6 +3080,7 @@ class ShimServer:
         upstream = upstream_model or cursor_upstream_model(slug)
         raw_body = body
         session_key = self._session_key(request)
+        scope = self._cache_scope(request)
         # Prefer continuing the agent that emitted these tool calls over spawning a new
         # one. Must run before ingest: completing the jobs unblocks the agent, which may
         # invoke again immediately, and it needs this turn's stream already attached.
@@ -3235,7 +3242,7 @@ class ShimServer:
                 cache_items = self._build_turn_cache_items(request, raw_body, output)
                 if cache_items:
                     await self._store_chatgpt_passthrough_conversation_async(
-                        session_key,
+                        scope,
                         str(payload["id"]),
                         cache_items,
                     )
@@ -3300,7 +3307,7 @@ class ShimServer:
                     return
                 turn_cached = True
                 await self._store_chatgpt_passthrough_conversation_async(
-                    session_key,
+                    scope,
                     state.response_id,
                     items,
                 )
@@ -3496,7 +3503,7 @@ class ShimServer:
                 cache_items = self._build_turn_cache_items(request, raw_body, state.output_items())
                 if cache_items:
                     await self._store_chatgpt_passthrough_conversation_async(
-                        self._session_key(request),
+                        self._cache_scope(request),
                         state.response_id,
                         cache_items,
                     )
@@ -3534,7 +3541,7 @@ class ShimServer:
             items = self._build_turn_cache_items(request, raw_body, output_items)
             if items:
                 await self._store_chatgpt_passthrough_conversation_async(
-                    self._session_key(request),
+                    self._cache_scope(request),
                     rid,
                     items,
                 )

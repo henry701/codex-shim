@@ -53,6 +53,7 @@ class CachePutTracker:
             items: list[Any],
             *,
             terminal: bool = True,
+            thread_id: str | None = None,
         ) -> None:
             tracker.records.append(
                 CachePutRecord(
@@ -62,7 +63,9 @@ class CachePutTracker:
                     terminal=terminal,
                 )
             )
-            return original_put(cache_self, session_key, response_id, items, terminal=terminal)
+            return original_put(
+                cache_self, session_key, response_id, items, terminal=terminal, thread_id=thread_id
+            )
 
         monkeypatch.setattr(ChatgptConversationCache, "put", tracking_put)
 

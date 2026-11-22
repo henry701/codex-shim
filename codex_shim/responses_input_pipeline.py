@@ -44,6 +44,8 @@ _TOOL_CALL_ID_PREFIX = {"function_call": "fc", "custom_tool_call": "ctc"}
 class ConversationCache(Protocol):
     def get(self, session_key: str, previous_response_id: str) -> list[Any] | None: ...
 
+    def latest(self, session_key: str, *, thread_id: str | None = None) -> list[Any] | None: ...
+
 
 def responses_input_items(input_value: Any) -> list[Any]:
     if isinstance(input_value, list):
@@ -258,6 +260,7 @@ def expand_cached_responses_input(
     delta_input: list[Any],
     expand_enabled: bool,
     context: str,
+    thread_id: str | None = None,
 ) -> list[Any]:
     if not expand_enabled or cache is None:
         return delta_input
@@ -270,9 +273,9 @@ def expand_cached_responses_input(
     _, delta_summary = summarize_compaction_input_items(delta_input, tail=6)
     cached = cache.get(session_key, previous_response_id)
     if cached is None:
-        latest_fn = getattr(cache, "latest", None)
-        if callable(latest_fn):
-            cached = latest_fn(session_key)
+        # Thread-scoped: a subagent shares the parent's session key, and the
+        # session-wide latest snapshot is often the other thread's history.
+        cached = cache.latest(session_key, thread_id=thread_id)
         if cached is None:
             if context == "compaction":
                 log_compaction_cache_expansion(
@@ -287,14 +290,15 @@ def expand_cached_responses_input(
             else:
                 print(
                     f"[chatgpt-cache] {context} MISS session={session_key} "
-                    f"previous_response_id={previous_response_id} delta_items={len(delta_input)}",
+                    f"previous_response_id={previous_response_id} delta_items={len(delta_input)} "
+                    f"thread={thread_id}",
                     flush=True,
                 )
             return delta_input
         print(
             f"[chatgpt-cache] {context} MISS-FALLBACK session={session_key} "
             f"previous_response_id={previous_response_id} latest_items={len(cached)} "
-            f"delta_items={len(delta_input)}",
+            f"delta_items={len(delta_input)} thread={thread_id}",
             flush=True,
         )
 
@@ -385,6 +389,7 @@ def prepare_responses_input_items(
     context: str,
     orphan_synthesis: bool = True,
     name_resolver: Callable[[str], str | None] | None = None,
+    thread_id: str | None = None,
 ) -> tuple[list[Any], list[str]]:
     expanded = expand_cached_responses_input(
         cache=cache,
@@ -393,6 +398,7 @@ def prepare_responses_input_items(
         delta_input=input_items,
         expand_enabled=expand_enabled,
         context=context,
+        thread_id=thread_id,
     )
     aligned = align_responses_tool_call_ids(expanded)
     warnings: list[str] = []
@@ -427,6 +433,7 @@ def apply_responses_input_pipeline_to_body(
     strip_previous_response_id: bool = False,
     orphan_synthesis: bool = True,
     name_resolver: Callable[[str], str | None] | None = None,
+    thread_id: str | None = None,
 ) -> dict[str, Any]:
     prepared = dict(body)
     raw_input = prepared.get("input")
@@ -440,6 +447,7 @@ def apply_responses_input_pipeline_to_body(
             context=context,
             orphan_synthesis=orphan_synthesis,
             name_resolver=name_resolver,
+            thread_id=thread_id,
         )
         _log_pipeline_warnings(warnings)
         prepared["input"] = repaired

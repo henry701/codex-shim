@@ -7,6 +7,7 @@ import os
 import re
 import threading
 from collections import OrderedDict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -19,6 +20,10 @@ _BYTE_SUFFIX_MULTIPLIERS = {"k": 1024, "m": 1024**2, "g": 1024**3}
 
 _UNSAFE_SEGMENT = re.compile(r"[^\w.\-]+")
 _UNSCOPED_SESSION_KEY = "_unscoped"
+# ``thread_id`` is written ahead of ``items`` so the owner is readable from the
+# file head without parsing a multi-MB snapshot.
+_THREAD_HEAD_BYTES = 4096
+_THREAD_HEAD = re.compile(r'^\{"version":\d+,"thread_id":("(?:[^"\\]|\\.)*")')
 _unscoped_warned = False
 
 
@@ -64,6 +69,21 @@ def thread_id_from_headers(headers: Mapping[str, str]) -> str | None:
     if isinstance(window, str) and window.strip():
         return window.strip().split(":", 1)[0]
     return None
+
+
+@dataclass(frozen=True)
+class CacheScope:
+    """Where a turn snapshot lives (``session_key``) and which Codex thread owns it."""
+
+    session_key: str
+    thread_id: str | None
+
+
+def cache_scope_from_headers(headers: Mapping[str, str]) -> CacheScope:
+    return CacheScope(
+        session_key=session_key_from_headers(headers),
+        thread_id=thread_id_from_headers(headers),
+    )
 
 
 def sanitize_path_segment(value: str) -> str:
@@ -127,6 +147,10 @@ class ChatgptConversationCache:
         self._disk: OrderedDict[tuple[str, str], int] = OrderedDict()
         self._disk_bytes = 0
         self._session_counts: dict[str, int] = {}
+        # Codex thread that produced each snapshot. Parent and subagent threads
+        # share one session key, so a lineage fallback must filter by thread.
+        # Absent key = not yet known (indexed from disk); read lazily.
+        self._threads: dict[tuple[str, str], str | None] = {}
         self._index_loaded = False
         self._lock = threading.RLock()
 
@@ -169,37 +193,67 @@ class ChatgptConversationCache:
         items: list[Any],
         *,
         terminal: bool = True,
+        thread_id: str | None = None,
     ) -> None:
         if not response_id or not items:
             return
         key = (session_key, response_id)
         with self._lock:
+            self._threads[key] = thread_id
             self._remember_locked(key, items)
             if not terminal:
                 return
             self._ensure_index_locked()
-        size = self._atomic_write(self._entry_path(session_key, response_id), items)
+        size = self._atomic_write(self._entry_path(session_key, response_id), items, thread_id=thread_id)
         with self._lock:
             self._note_disk_locked(key, size)
             self._evict_locked()
 
-    def latest(self, session_key: str) -> list[Any] | None:
-        """Most recently stored snapshot for this session, or None."""
+    def latest(self, session_key: str, *, thread_id: str | None = None) -> list[Any] | None:
+        """Most recently stored snapshot for this session, or None.
+
+        With ``thread_id`` only snapshots stored by that Codex thread qualify.
+        Parent and spawned subagent threads share the session key; an unscoped
+        fallback hands one thread the other's conversation.
+        """
         if not session_key:
             return None
         with self._lock:
             self._ensure_index_locked()
-            response_id = None
-            for key in reversed(self._disk):
-                if key[0] == session_key:
-                    response_id = key[1]
-                    break
-            if response_id is None:
-                for key in reversed(self._memory):
-                    if key[0] == session_key:
-                        return copy.deepcopy(self._memory[key])
-                return None
-        return self.get(session_key, response_id)
+            disk_keys = [key for key in reversed(self._disk) if key[0] == session_key]
+            memory_keys = [
+                key for key in reversed(self._memory) if key[0] == session_key and key not in self._disk
+            ]
+        for key in disk_keys:
+            if thread_id is None or self._thread_of(key) == thread_id:
+                return self.get(*key)
+        for key in memory_keys:
+            if thread_id is None or self._thread_of(key) == thread_id:
+                with self._lock:
+                    cached = self._memory.get(key)
+                    if cached is not None:
+                        return copy.deepcopy(cached)
+        return None
+
+    def _thread_of(self, key: tuple[str, str]) -> str | None:
+        with self._lock:
+            if key in self._threads:
+                return self._threads[key]
+        thread_id: str | None = None
+        try:
+            with self._entry_path(*key).open("rb") as handle:
+                head = handle.read(_THREAD_HEAD_BYTES).decode("utf-8", errors="replace")
+        except OSError:
+            head = ""
+        match = _THREAD_HEAD.match(head)
+        if match:
+            raw = json.loads(match.group(1))
+            if isinstance(raw, str) and raw:
+                thread_id = raw
+        with self._lock:
+            if key in self._disk or key in self._memory:
+                self._threads[key] = thread_id
+        return thread_id
 
     def prune_until(self, max_bytes: int) -> dict[str, int]:
         limit = max(0, int(max_bytes))
@@ -245,7 +299,9 @@ class ChatgptConversationCache:
         self._memory[key] = copy.deepcopy(items)
         self._memory.move_to_end(key)
         while len(self._memory) > self._max_memory_entries:
-            self._memory.popitem(last=False)
+            evicted, _ = self._memory.popitem(last=False)
+            if evicted not in self._disk:
+                self._threads.pop(evicted, None)
 
     def _touch_locked(self, key: tuple[str, str]) -> None:
         if key in self._memory:
@@ -281,10 +337,13 @@ class ChatgptConversationCache:
                 self._session_counts[key[0]] = self._session_counts.get(key[0], 0) + 1
         self._index_loaded = True
 
-    def _atomic_write(self, path: Path, items: list[Any]) -> int:
+    def _atomic_write(self, path: Path, items: list[Any], *, thread_id: str | None) -> int:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(path.suffix + ".tmp")
-        payload = {"version": _CACHE_VERSION, "items": copy.deepcopy(items)}
+        payload: dict[str, Any] = {"version": _CACHE_VERSION}
+        if thread_id:
+            payload["thread_id"] = thread_id
+        payload["items"] = copy.deepcopy(items)
         data = json.dumps(payload, separators=(",", ":"))
         tmp.write_text(data)
         os.replace(tmp, path)
@@ -317,6 +376,7 @@ class ChatgptConversationCache:
         size = self._disk.pop(key, 0)
         self._disk_bytes = max(0, self._disk_bytes - size)
         self._memory.pop(key, None)
+        self._threads.pop(key, None)
         remaining = self._session_counts.get(key[0], 0) - 1
         if remaining <= 0:
             self._session_counts.pop(key[0], None)
