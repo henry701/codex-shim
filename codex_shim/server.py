@@ -1445,7 +1445,6 @@ class ShimServer:
         )
         upstream_url = responses_websocket_url(route.base_url)
         source = f"byok-openai-responses-ws:{route.slug}"
-        scope = self._cache_scope(request)
         collector = ChatgptPassthroughResponseCollector(forwarded)
         custom_call_ids: set[str] = set()
 
@@ -1497,14 +1496,7 @@ class ShimServer:
                     continue
                 print(f"[ws-passthrough] upstream relay failed url={upstream_url} err={exc}", flush=True)
                 return False
-        if collector.completed_response_id:
-            items = self._build_turn_cache_items(request, raw_body, collector.output_items())
-            if items:
-                await self._store_chatgpt_passthrough_conversation_async(
-                    scope,
-                    collector.response_id,
-                    items,
-                )
+        self._cache_collected_turn(request, raw_body, collector)
         return True
 
     async def _handle_chatgpt_ws_passthrough_response_create(
@@ -1671,15 +1663,10 @@ class ShimServer:
             break
 
         if collector.completed_response_id:
+            # Only a completed response advances the native upstream chain. A
+            # partial one is served from the in-memory snapshot via expansion.
             passthrough.note_chained_response(upstream_url, collector.response_id)
-            items = self._build_turn_cache_items(request, raw_body, collector.output_items())
-            if items:
-                await self._store_chatgpt_passthrough_conversation_async(
-                    scope,
-                    collector.response_id,
-                    items,
-                    terminal=True,
-                )
+        self._cache_collected_turn(request, raw_body, collector)
         return True
 
     async def _handle_chatgpt_response_create_websocket_http(
@@ -1733,14 +1720,6 @@ class ShimServer:
             await _write_ws_error(ws, posted.status, code, message, upstream=True)
             return
         collector = ChatgptPassthroughResponseCollector(forwarded)
-
-        def cache_store(response_id: str | None, output: list[Any], *, terminal: bool = False) -> None:
-            if not response_id or not output:
-                return
-            items = self._build_turn_cache_items(request, raw_body, output)
-            if items:
-                self._store_chatgpt_passthrough_conversation(scope, response_id, items, terminal=terminal)
-
         try:
             await _relay_sse_response_to_ws(
                 upstream,
@@ -1752,7 +1731,7 @@ class ShimServer:
                 emit_failed_on_unmapped_error=not _is_ws_handshake_probe(raw_body),
             )
         finally:
-            cache_store(collector.completed_response_id, collector.output_items(), terminal=True)
+            self._cache_collected_turn(request, raw_body, collector)
             await _close_upstream(upstream)
 
     async def _handle_response_create_websocket(
@@ -2608,6 +2587,34 @@ class ShimServer:
             return []
         return [*input_items, *copy.deepcopy(output_items)]
 
+    def _cache_collected_turn(
+        self,
+        request: web.Request,
+        raw_body: dict[str, Any],
+        collector: ChatgptPassthroughResponseCollector,
+    ) -> None:
+        """Snapshot one streamed turn under its response id.
+
+        Completed: memory + disk. Any other end (``response.incomplete`` from an
+        interrupt, failed after output, aborted stream): memory only. Codex
+        chains its next request on an interrupted response's id, so the partial
+        snapshot turns that lookup into a HIT instead of a lineage fallback,
+        while the persisted chain only ever holds completed turns.
+        """
+        response_id = collector.response_id
+        if not response_id:
+            return
+        items = self._build_turn_cache_items(request, raw_body, collector.output_items())
+        if not collector.completed and items:
+            print(
+                f"[chatgpt-cache] partial snapshot (memory-only) response_id={response_id} "
+                f"items={len(items)} output_items={len(collector.output_items())}",
+                flush=True,
+            )
+        self._store_chatgpt_passthrough_conversation(
+            self._cache_scope(request), response_id, items, terminal=collector.completed
+        )
+
     def _store_chatgpt_passthrough_conversation(
         self,
         scope: CacheScope,
@@ -2811,17 +2818,7 @@ class ShimServer:
                     except ClientError as exc:
                         await guard.note_upstream_disconnect(exc)
                     finally:
-                        if collector.completed_response_id and collector.output_items():
-                            cache_items = self._build_turn_cache_items(
-                                request, raw_body, collector.output_items()
-                            )
-                            if cache_items:
-                                await self._store_chatgpt_passthrough_conversation_async(
-                                    scope,
-                                    collector.response_id,
-                                    cache_items,
-                                    terminal=True,
-                                )
+                        self._cache_collected_turn(request, raw_body, collector)
             return response
         async with ClientSession(timeout=self.timeout) as session:
             posted = await post_chatgpt_with_retry(
@@ -3005,15 +3002,7 @@ class ShimServer:
                 except ClientError as exc:
                     await guard.note_upstream_disconnect(exc)
                 finally:
-                    if collector.completed_response_id and collector.output_items():
-                        cache_items = self._build_turn_cache_items(request, raw_body, collector.output_items())
-                        if cache_items:
-                            await self._store_chatgpt_passthrough_conversation_async(
-                                scope,
-                                collector.response_id,
-                                cache_items,
-                                terminal=True,
-                            )
+                    self._cache_collected_turn(request, raw_body, collector)
             return response
 
     async def _chatgpt_compact_passthrough(
@@ -4120,13 +4109,7 @@ class ShimServer:
                             await _safe_write(response, f"data: {line}\n\n".encode())
                 except ClientError as exc:
                     await guard.note_upstream_disconnect(exc)
-            if collector.completed_response_id:
-                self._store_responses_turn_conversation(
-                    request,
-                    body,
-                    collector.completed_response_id,
-                    collector.output_items(),
-                )
+            self._cache_collected_turn(request, body, collector)
             return response
 
     async def _post_openai_chat_completions(

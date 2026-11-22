@@ -560,3 +560,65 @@ async def test_expand_retry_still_fails_falls_back_to_http(
     assert captured_http["body"]["input"][2] == tool_output
     assert len(upstream_state.received_frames) == 3
     assert len(upstream_state.handshakes) == 2
+
+
+@pytest.mark.asyncio
+async def test_chatgpt_http_sse_incomplete_stream_keeps_partial_in_memory_only(
+    monkeypatch, tmp_path, auth_present, chatgpt_cache_dir
+):
+    monkeypatch.setenv("CODEX_SHIM_WS_PASSTHROUGH", "0")
+    tracker = CachePutTracker()
+    tracker.install(monkeypatch)
+
+    class FakeUpstream:
+        status = 200
+        content_type = "text/event-stream"
+        headers = {}
+
+        def __init__(self) -> None:
+            self.content = _FakeSseContent(
+                [
+                    b'data: {"type":"response.created","response":{"id":"resp_cut","model":"gpt-5.5"}}\n\n',
+                    (
+                        b'data: {"type":"response.output_item.done","response":{"id":"resp_cut"},'
+                        b'"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"half"}]}}\n\n'
+                    ),
+                    b'data: {"type":"response.incomplete","response":{"id":"resp_cut","model":"gpt-5.5","status":"incomplete"}}\n\n',
+                ]
+            )
+
+        def release(self) -> None:
+            pass
+
+    async def fake_post(self, url, json=None, headers=None):
+        return FakeUpstream()
+
+    monkeypatch.setattr("codex_shim.server.ClientSession.post", fake_post)
+
+    settings = tmp_path / "settings.json"
+    settings.write_text("{}")
+    server = ShimServer(settings)
+    shim_client = TestClient(TestServer(server.app()))
+    await shim_client.start_server()
+    try:
+        ws = await shim_client.ws_connect("/v1/responses", headers={"session-id": "http-partial"})
+        await ws.send_json(
+            {
+                "type": "response.create",
+                "model": "codex-gpt-5-5",
+                "input": [{"type": "message", "role": "user", "content": "go"}],
+                "stream": True,
+            }
+        )
+        for _ in range(3):
+            msg = await ws.receive(timeout=2)
+            assert msg.type == WSMsgType.TEXT
+        await ws.close()
+    finally:
+        await shim_client.close()
+
+    assert [(record.response_id, record.terminal) for record in tracker.records] == [("resp_cut", False)]
+    assert not list(chatgpt_cache_dir.rglob("*.json"))
+    partial = server._chatgpt_conversation_cache.get("http-partial", "resp_cut")
+    assert partial is not None
+    assert "half" in json.dumps(partial)
