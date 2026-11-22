@@ -22,6 +22,12 @@ and this project does not yet follow semantic versioning (pre-1.0).
   default). Routes discovered with efforts forward the selected
   `reasoning.effort` as Chat Completions `reasoning_effort`.
 
+- `integrations/opencode-local-llama/`: an OpenCode V2 plugin with the same
+  live behavior for OpenCode's own `local` provider (listed only while a
+  llama-server is up; context and reasoning variants from `/props`; endpoints
+  from `local_servers` in `models.json`). Tested against the same recorded
+  llama-server fixtures as the Python suite.
+
 - The ChatGPT passthrough catalog is built from live sources only. The
   hardcoded `FALLBACK_CHATGPT_PASSTHROUGH_SLUGS` list (gpt-6-astra …
   gpt-5.2, codex-auto-review) is gone: model rows come from the ChatGPT

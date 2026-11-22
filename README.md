@@ -683,6 +683,10 @@ started or stopped server shows up in `/v1/models` and `/api/models` within
 `cache_ttl_sec`; the Desktop catalog file is republished within
 `poll_interval_sec` (Desktop rereads it on restart).
 
+OpenCode gets the same behavior for its own `local` provider from the plugin
+in [`integrations/opencode-local-llama/`](integrations/opencode-local-llama/),
+which reads the same `local_servers` block.
+
 Repeated `codex-shim enable`, `codex-shim app`, and `codex-shim model use ...`
 runs are idempotent: the shim-managed top-level keys,
 legacy `[model_providers.codex_shim]` block, and managed `[features]` block are
