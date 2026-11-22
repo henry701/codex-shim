@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from . import mcp_search
@@ -847,6 +847,8 @@ def _decode_thinking_blob(encoded: Any) -> dict[str, Any] | None:
 def responses_to_chat(
     body: dict[str, Any],
     upstream_model: str,
+    *,
+    reasoning_efforts: Sequence[str] = (),
 ) -> dict[str, Any]:
     messages = []
     instructions_text = _content_to_text(body.get("instructions")) if body.get("instructions") else ""
@@ -886,6 +888,11 @@ def responses_to_chat(
     _copy_if_present(body, chat, "max_tokens")
     _copy_if_present(body, chat, "parallel_tool_calls")
     _copy_if_present(body, chat, "reasoning_effort")
+    if "reasoning_effort" not in chat:
+        effort = _responses_reasoning_effort(body)
+        # Only routes that declare the effort accept it; others never see the field.
+        if effort is not None and effort in reasoning_efforts:
+            chat["reasoning_effort"] = effort
 
     tools = _responses_tools_to_chat_tools(body.get("tools"))
     if tools:
@@ -894,6 +901,14 @@ def responses_to_chat(
         if tool_choice is not None:
             chat["tool_choice"] = tool_choice
     return chat
+
+
+def _responses_reasoning_effort(body: dict[str, Any]) -> str | None:
+    reasoning = body.get("reasoning")
+    if not isinstance(reasoning, dict):
+        return None
+    effort = str(reasoning.get("effort") or "").strip().lower()
+    return effort or None
 
 
 def responses_to_anthropic(body: dict[str, Any], upstream_model: str, max_tokens: int | None) -> dict[str, Any]:

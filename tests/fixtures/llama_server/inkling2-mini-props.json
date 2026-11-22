@@ -1,0 +1,54 @@
+{
+  "default_generation_settings": {
+    "params": {
+      "temperature": 1.0,
+      "top_k": 0,
+      "top_p": 1.0,
+      "min_p": 0.0,
+      "n_predict": -1,
+      "chat_format": "Content-only",
+      "reasoning_format": "none",
+      "reasoning_in_content": false
+    },
+    "n_ctx": 92160
+  },
+  "total_slots": 1,
+  "model_alias": "/models/Inkling-2-Mini-UD-IQ3_XXS.gguf",
+  "model_ftype": "IQ3_XXS - 3.0625 bpw",
+  "model_path": "/models/Inkling-2-Mini-UD-IQ3_XXS.gguf",
+  "modalities": {
+    "vision": false,
+    "video": false,
+    "audio": false
+  },
+  "endpoint_slots": true,
+  "endpoint_props": false,
+  "endpoint_metrics": false,
+  "ui": true,
+  "ui_settings": {},
+  "chat_template": "{%- set effort_map = {\"none\": 0.0, \"minimal\": 0.1, \"low\": 0.2, \"medium\": 0.7, \"high\": 0.9, \"xhigh\": 0.99, \"max\": 0.99} -%}\n{%- set role_token = {\"user\": \"<|message_user|>\", \"assistant\": \"<|message_model|>\", \"system\": \"<|message_system|>\", \"tool\": \"<|message_tool|>\"} -%}\n\n{%- macro emit_thinking_effort() -%}\n    {%- set eff = reasoning_effort if reasoning_effort is defined and reasoning_effort is n\n{#- trimmed -#}\n  {%- endif -%}\n    {%- set rtok = header.text -%}\n    {%- set rendered -%}\n\n    {%- if message.role == \"assistant\" and message.reasoning_content is defined and message.reasoning_content -%}\n        {{- rtok ~ \"<|content_thinking|>\" ~ message.reasoning_content ~ \"<|end_message|>\" -}}\n    {%- endif -%}\n\n    {%- if messa",
+  "chat_template_caps": {
+    "supports_object_arguments": true,
+    "supports_parallel_tool_calls": true,
+    "supports_preserve_reasoning": true,
+    "supports_reasoning_effort": true,
+    "supports_string_content": true,
+    "supports_system_role": true,
+    "supports_tool_calls": true,
+    "supports_tools": true,
+    "supports_typed_content": true,
+    "reasoning_effort_levels": [
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "max"
+    ],
+    "reasoning_effort_rejected": []
+  },
+  "bos_token": "",
+  "eos_token": "<|content_model_end_sampling|>",
+  "build_info": "b7-d41b922",
+  "is_sleeping": false,
+  "cors_proxy_enabled": false
+}

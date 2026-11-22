@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-import ipaddress
 import json
 import logging
 import os
@@ -17,6 +16,7 @@ from urllib.parse import urlencode, urlparse
 from urllib.request import urlopen
 from pathlib import Path
 
+from . import local_servers
 from .header_passthrough import KEYLESS_API_KEY
 from .naming import ROUTE_LABEL_PREFIXES, description_for_route, display_name_from_slug
 from .net.retry import RetryPolicy, request_urllib
@@ -66,12 +66,6 @@ class DiscoverTemplate:
     label_prefix: str | None = None
     # Host exposes /chat/completions vs /responses according to models.dev npm.
     honors_models_dev_sdk: bool = False
-
-
-@dataclass(frozen=True)
-class LocalModelRecord:
-    model_id: str
-    max_context_limit: int | None = None
 
 
 ZEN_PUBLIC_TEMPLATE = DiscoverTemplate(
@@ -468,19 +462,6 @@ def is_zen_public_model(model_id: str) -> bool:
     return lower in _ZEN_PUBLIC_IDS or lower.endswith("-free")
 
 
-def is_local_base_url(base_url: str) -> bool:
-    host = (urlparse(base_url).hostname or "").strip().lower()
-    if not host:
-        return False
-    if host in {"localhost", "127.0.0.1", "::1"}:
-        return True
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    return ip.is_private or ip.is_loopback
-
-
 def infer_discover_templates(models: list[ShimModel]) -> list[DiscoverTemplate]:
     _ = models
     return []
@@ -491,8 +472,17 @@ def discover_byok_models(
     *,
     settings_data: dict[str, Any] | None = None,
 ) -> list[ShimModel]:
-    """Return explicit models plus auto-discovered entries from provider listings."""
-    explicit_models = refresh_local_explicit_models(explicit_models, settings_data=settings_data)
+    """Return explicit models plus remote discovery plus live local servers."""
+    remote = discover_remote_byok_models(explicit_models, settings_data=settings_data)
+    return local_servers.apply_local_servers(remote, settings_data)
+
+
+def discover_remote_byok_models(
+    explicit_models: list[ShimModel],
+    *,
+    settings_data: dict[str, Any] | None = None,
+) -> list[ShimModel]:
+    """Explicit models plus provider-listing discovery; local rows stay unresolved templates."""
     explicit_models = enrich_explicit_opencode_reasoning_efforts(
         explicit_models, settings_data=settings_data
     )
@@ -572,72 +562,6 @@ def enrich_explicit_opencode_reasoning_efforts(
         changed = True
         enriched.append(replace(model, raw={**model.raw, "reasoning_efforts": list(efforts)}))
     return enriched if changed else models
-
-
-def refresh_local_explicit_models(
-    explicit_models: list[ShimModel],
-    *,
-    settings_data: dict[str, Any] | None = None,
-) -> list[ShimModel]:
-    refreshed: list[ShimModel] = []
-    for model in explicit_models:
-        if not _should_refresh_local_model(model, settings_data):
-            refreshed.append(model)
-            continue
-        records = fetch_local_openai_models(model.base_url, model.api_key)
-        if not records:
-            refreshed.append(model)
-            continue
-        if len(records) == 1:
-            record = records[0]
-            refreshed.append(
-                replace(
-                    model,
-                    model=record.model_id,
-                    display_name=_local_display_name(record.model_id),
-                    max_context_limit=record.max_context_limit or model.max_context_limit,
-                    raw={**model.raw, "discovered_local": True},
-                )
-            )
-            continue
-        slug_prefix = model.slug or "local"
-        for offset, record in enumerate(records):
-            slug = slug_prefix if offset == 0 else f"{slug_prefix}-{slugify(record.model_id)}"
-            refreshed.append(
-                ShimModel(
-                    slug=slug,
-                    model=record.model_id,
-                    display_name=_local_display_name(record.model_id),
-                    provider=model.provider,
-                    base_url=model.base_url,
-                    api_key=model.api_key,
-                    index=model.index + offset,
-                    max_context_limit=record.max_context_limit or model.max_context_limit,
-                    max_output_tokens=model.max_output_tokens,
-                    no_image_support=model.no_image_support,
-                    supports_reasoning_summaries=model.supports_reasoning_summaries,
-                    extra_headers=dict(model.extra_headers),
-                    raw={**model.raw, "discovered_local": True},
-                )
-            )
-    return refreshed
-
-
-def _should_refresh_local_model(model: ShimModel, settings_data: dict[str, Any] | None) -> bool:
-    row = model.raw if isinstance(model.raw, dict) else {}
-    discover_flag = row.get("discover")
-    if discover_flag is False:
-        return False
-    if discover_flag in {True, "local", "true"}:
-        return True
-    if discover_enabled(settings_data, "local", has_template=True) and is_local_base_url(model.base_url):
-        return True
-    return False
-
-
-def _local_display_name(model_id: str) -> str:
-    body = model_id.removesuffix(".gguf")
-    return display_name_from_slug(slugify(body), label_prefix="local")
 
 
 def merge_discovered_models(explicit: list[ShimModel], discovered: list[ShimModel]) -> list[ShimModel]:
@@ -1254,32 +1178,6 @@ def fetch_nvidia_integrate_model_ids() -> list[str]:
     )
 
 
-def fetch_local_openai_models(base_url: str, api_key: str) -> list[LocalModelRecord]:
-    url = f"{base_url.rstrip('/')}/models"
-    headers: dict[str, str] = {}
-    token = api_key.strip()
-    if token and token not in {"local", "ollama"}:
-        headers["Authorization"] = f"Bearer {token}"
-    try:
-        payload = fetch_http_json(url, headers=headers, timeout=5.0)
-    except (OSError, URLError, json.JSONDecodeError, ValueError):
-        return []
-    if not isinstance(payload, dict):
-        return []
-    rows = payload.get("data")
-    if not isinstance(rows, list):
-        return []
-    records: list[LocalModelRecord] = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        model_id = str(row.get("id") or "").strip()
-        if not model_id:
-            continue
-        records.append(LocalModelRecord(model_id=model_id, max_context_limit=_context_from_model_row(row)))
-    return records
-
-
 def discover_chatgpt_model_ids_from_openai_api() -> list[str]:
     api_key = os.environ.get("OPENAI_API_KEY", "").strip()
     if not api_key:
@@ -1504,26 +1402,6 @@ def _template_has_credentials(template: DiscoverTemplate) -> bool:
     if template.kind in {"nous", "nous_portal"}:
         return bool(_resolved_api_key(template.api_key) or resolve_nous_api_key())
     return bool(_resolved_api_key(template.api_key))
-
-
-def _context_from_model_row(row: dict[str, Any]) -> int | None:
-    for key in ("context_length", "max_context_length", "n_ctx"):
-        value = row.get(key)
-        if value not in (None, ""):
-            try:
-                return int(value)
-            except (TypeError, ValueError):
-                pass
-    meta = row.get("meta")
-    if isinstance(meta, dict):
-        for key in ("n_ctx_train", "n_ctx", "context_length"):
-            value = meta.get(key)
-            if value not in (None, ""):
-                try:
-                    return int(value)
-                except (TypeError, ValueError):
-                    pass
-    return None
 
 
 def discover_summary(

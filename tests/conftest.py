@@ -47,10 +47,23 @@ def _disable_model_discovery_by_default(monkeypatch, request):
     monkeypatch.setattr("codex_shim.discover.fetch_nvidia_integrate_model_ids", lambda: [])
     monkeypatch.setattr("codex_shim.discover.fetch_models_dev_catalog", lambda: {}, raising=False)
     monkeypatch.setattr("codex_shim.discover.discover_opencode_cli_ids", lambda *_args, **_kwargs: [])
-    monkeypatch.setattr("codex_shim.discover.fetch_local_openai_models", lambda *_args, **_kwargs: [])
     monkeypatch.setattr("codex_shim.discover.discover_chatgpt_models_from_cursor", lambda: [])
     monkeypatch.setattr("codex_shim.discover.discover_chatgpt_model_ids_from_openai_api", lambda: [])
     monkeypatch.setattr("codex_shim.discover.fetch_chatgpt_codex_backend_models", lambda **_kwargs: [])
+
+
+@pytest.fixture(autouse=True)
+def _disable_local_server_probes_by_default(monkeypatch, request):
+    # Many tests route `local-llama` rows at 127.0.0.1:28000; never probe real local servers.
+    from codex_shim.local_servers import clear_local_probe_cache
+
+    clear_local_probe_cache()
+    if request.node.get_closest_marker("local_servers"):
+        yield
+        clear_local_probe_cache()
+        return
+    monkeypatch.setattr("codex_shim.local_servers.apply_local_servers", lambda models, _settings_data: models)
+    yield
 
 
 @pytest.fixture(autouse=True)

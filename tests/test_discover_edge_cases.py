@@ -6,19 +6,17 @@ import pytest
 
 from codex_shim.catalog import write_catalog
 from codex_shim.discover import (
-    LocalModelRecord,
     _catalog_slug_for_model,
     _enrich_builtin_template,
     _resolved_api_key,
     discover_byok_models,
     fetch_openrouter_free_model_ids,
-    is_local_base_url,
     merge_discovered_models,
     provider_for_discovered_model,
-    refresh_local_explicit_models,
     OPENROUTER_FREE_TEMPLATE,
     ZEN_PAID_TEMPLATE,
 )
+from codex_shim.local_servers import is_local_base_url
 from codex_shim.settings import ModelSettings, ShimModel, load_chatgpt_passthrough_catalog_models
 
 pytestmark = pytest.mark.enable_model_discovery
@@ -27,20 +25,6 @@ pytestmark = pytest.mark.enable_model_discovery
 @pytest.fixture
 def auth_missing(monkeypatch, tmp_path):
     monkeypatch.setattr("codex_shim.settings.DEFAULT_CODEX_AUTH", tmp_path / "missing-auth.json")
-
-
-def _local_model(**overrides) -> ShimModel:
-    base = dict(
-        slug="local-llama",
-        model="stale.gguf",
-        display_name="Stale",
-        provider="generic-chat-completion-api",
-        base_url="http://127.0.0.1:28000/v1",
-        api_key="local",
-        raw={"discover": "local"},
-    )
-    base.update(overrides)
-    return ShimModel(**base)
 
 
 def test_discover_disabled_globally_skips_builtin_templates(monkeypatch):
@@ -141,34 +125,6 @@ def test_paid_zen_discovered_with_api_key(monkeypatch):
     paid = next(model for model in models if model.slug == "zen-deepseek-v4-flash")
     assert paid.api_key == "sk-opencode-test"
     assert paid.raw.get("discover_kind") == "zen"
-
-
-def test_local_refresh_keeps_explicit_when_endpoint_unreachable(monkeypatch):
-    monkeypatch.setattr("codex_shim.discover.fetch_local_openai_models", lambda *_a, **_k: [])
-    [kept] = refresh_local_explicit_models([_local_model()])
-    assert kept.model == "stale.gguf"
-    assert kept.display_name == "Stale"
-    assert "discovered_local" not in kept.raw
-
-
-def test_local_refresh_skipped_when_discover_false():
-    model = _local_model(raw={"discover": False})
-    [kept] = refresh_local_explicit_models([model])
-    assert kept.model == "stale.gguf"
-
-
-def test_local_refresh_expands_multiple_models(monkeypatch):
-    monkeypatch.setattr(
-        "codex_shim.discover.fetch_local_openai_models",
-        lambda *_a, **_k: [
-            LocalModelRecord("alpha.gguf", 8192),
-            LocalModelRecord("beta.gguf", 16384),
-        ],
-    )
-    refreshed = refresh_local_explicit_models([_local_model()])
-    assert [model.slug for model in refreshed] == ["local-llama", "local-llama-beta-gguf"]
-    assert refreshed[0].model == "alpha.gguf"
-    assert refreshed[1].max_context_limit == 16384
 
 
 def test_is_local_base_url_private_ranges():

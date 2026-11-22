@@ -6,9 +6,12 @@ import logging
 import os
 from pathlib import Path
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .catalog_slugs import CHATGPT_CATALOG_SLUG, CHATGPT_UPSTREAM_DEFAULT, codex_catalog_slug, upstream_from_codex_catalog_slug
+
+if TYPE_CHECKING:
+    from .local_servers import LocalServersConfig
 
 logger = logging.getLogger(__name__)
 
@@ -369,18 +372,40 @@ class ModelSettings:
         self.path = Path(path or DEFAULT_SETTINGS).expanduser()
 
     def load(self) -> list[ShimModel]:
+        return self.with_local_servers(self.load_base())
+
+    def load_base(self) -> list[ShimModel]:
+        """Explicit plus remote-discovered models; local server rows unresolved.
+
+        Remote discovery is slow and cached for hours; local servers come and go,
+        so callers re-apply :meth:`with_local_servers` on every read.
+        """
+        from .discover import discover_remote_byok_models
+
+        data = self._read_settings()
+        explicit = self._models_from_settings_data(data) if data is not None else []
+        return discover_remote_byok_models(explicit, settings_data=data if isinstance(data, dict) else None)
+
+    def with_local_servers(self, models: list[ShimModel]) -> list[ShimModel]:
+        from .local_servers import apply_local_servers
+
+        return apply_local_servers(models, self._settings_data())
+
+    def local_servers_config(self) -> LocalServersConfig:
+        from .local_servers import parse_local_servers_config
+
+        return parse_local_servers_config(self._settings_data())
+
+    def _read_settings(self) -> Any | None:
         if not self.path.exists():
             if self.path == DEFAULT_SETTINGS:
-                from .discover import discover_byok_models
-
-                return discover_byok_models([], settings_data=None)
+                return None
             raise FileNotFoundError(self.path)
-        data = json.loads(self.path.read_text())
-        explicit = self._models_from_settings_data(data)
-        from .discover import discover_byok_models
+        return json.loads(self.path.read_text())
 
-        settings_data = data if isinstance(data, dict) else None
-        return discover_byok_models(explicit, settings_data=settings_data)
+    def _settings_data(self) -> dict[str, Any] | None:
+        data = self._read_settings()
+        return data if isinstance(data, dict) else None
 
     def load_explicit(self) -> list[ShimModel]:
         """Configured models only — no provider discovery (safe for fast bind)."""

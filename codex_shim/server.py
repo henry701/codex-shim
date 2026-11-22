@@ -153,6 +153,7 @@ from .ws_passthrough import (
     ws_passthrough_enabled,
 )
 from .hostguard import build_allowed_hosts, host_guard_middleware
+from .local_servers import chat_reasoning_efforts, local_routes_signature
 from .settings import (
     CHATGPT_MODEL_SLUG,
     DEFAULT_CHATGPT_CONVERSATIONS_DIR,
@@ -292,9 +293,13 @@ class ShimServer:
         self.settings = ModelSettings(settings_path)
         self.host = host
         self.timeout = ClientTimeout(total=None, sock_connect=120, sock_read=None)
+        # Remote/explicit models (slow discovery, long TTL). Live local server
+        # routes are re-applied on every read via ``settings.with_local_servers``.
         self._models_cache: tuple[float, list[ShimModel]] | None = None
         self._models_load_lock = asyncio.Lock()
         self._catalog_refresh_task: asyncio.Task[None] | None = None
+        self._local_watch_task: asyncio.Task[None] | None = None
+        self._published_local_signature: tuple[tuple[Any, ...], ...] | None = None
         self._health_snapshot: dict[str, Any] = {
             "ok": True,
             "models": 0,
@@ -888,17 +893,18 @@ class ShimServer:
         asyncio.get_running_loop().run_in_executor(None, detect_opencode_cli_version)
         if _CATALOG_REFRESH_INITIAL_DELAY_SEC is not None:
             self._catalog_refresh_task = asyncio.create_task(self._catalog_refresh_loop())
+            self._local_watch_task = asyncio.create_task(self._local_servers_watch_loop())
 
     async def _on_cleanup(self, _app: web.Application) -> None:
-        task = self._catalog_refresh_task
+        tasks = [task for task in (self._catalog_refresh_task, self._local_watch_task) if task is not None]
         self._catalog_refresh_task = None
-        if task is None:
-            return
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+        self._local_watch_task = None
+        for task in tasks:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
     async def _catalog_refresh_loop(self) -> None:
         delay = _CATALOG_REFRESH_INITIAL_DELAY_SEC
@@ -919,10 +925,43 @@ class ShimServer:
 
         expire_models_dev_catalog_cache()
         expire_opencode_cli_models_cache()
-        models = await asyncio.to_thread(self.settings.load)
-        self._models_cache = (time.monotonic(), models)
+        base = await asyncio.to_thread(self.settings.load_base)
+        self._models_cache = (time.monotonic(), base)
+        models = await asyncio.to_thread(self.settings.with_local_servers, base)
+        self._health_snapshot = self._compute_health_snapshot_from_models(models)
+        self._published_local_signature = local_routes_signature(models)
+        await asyncio.to_thread(self._persist_refreshed_catalogs, models)
+
+    async def _local_servers_watch_loop(self) -> None:
+        while True:
+            try:
+                interval = self.settings.local_servers_config().poll_interval_sec
+            except (OSError, ValueError) as exc:
+                print(f"[local-servers] settings unreadable, watch stopped: {exc}", flush=True)
+                return
+            if interval <= 0:
+                return
+            await asyncio.sleep(interval)
+            try:
+                await self._republish_if_local_servers_changed()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                print(f"[local-servers] check failed: {exc}", flush=True)
+
+    async def _republish_if_local_servers_changed(self) -> bool:
+        """Republish the Desktop catalog when a local server starts, stops or changes."""
+        models = await self._load_models()
+        signature = local_routes_signature(models)
+        previous = self._published_local_signature
+        self._published_local_signature = signature
+        if previous is None or previous == signature:
+            return False
+        slugs = ",".join(entry[0] for entry in signature) or "none"
+        print(f"[local-servers] changed live={slugs}; republishing catalog", flush=True)
         self._health_snapshot = self._compute_health_snapshot_from_models(models)
         await asyncio.to_thread(self._persist_refreshed_catalogs, models)
+        return True
 
     def _persist_refreshed_catalogs(self, models: list[ShimModel]) -> None:
         from . import cli
@@ -970,12 +1009,15 @@ class ShimServer:
         now = time.monotonic()
         cached = self._models_cache
         if cached is not None and now - cached[0] < _MODELS_CACHE_TTL_SEC:
-            return cached[1]
-        models = self.settings.load()
-        self._models_cache = (time.monotonic(), models)
-        return models
+            return self.settings.with_local_servers(cached[1])
+        base = self.settings.load_base()
+        self._models_cache = (time.monotonic(), base)
+        return self.settings.with_local_servers(base)
 
     async def _load_models(self) -> list[ShimModel]:
+        return await asyncio.to_thread(self.settings.with_local_servers, await self._load_base_models())
+
+    async def _load_base_models(self) -> list[ShimModel]:
         now = time.monotonic()
         cached = self._models_cache
         if cached is not None and now - cached[0] < _MODELS_CACHE_TTL_SEC:
@@ -985,9 +1027,9 @@ class ShimServer:
             cached = self._models_cache
             if cached is not None and now - cached[0] < _MODELS_CACHE_TTL_SEC:
                 return cached[1]
-            models = await asyncio.to_thread(self.settings.load)
-            self._models_cache = (time.monotonic(), models)
-            return models
+            base = await asyncio.to_thread(self.settings.load_base)
+            self._models_cache = (time.monotonic(), base)
+            return base
 
     async def picker_page(self, _request: web.Request) -> web.Response:
         return web.Response(text=_picker_html(self.picker_token), content_type="text/html")
@@ -1889,7 +1931,7 @@ class ShimServer:
         if route.is_openai_responses:
             return await self._post_openai_responses(request, route, body)
         if route.is_openai_chat:
-            forwarded = responses_to_chat(body, route.model)
+            forwarded = responses_to_chat(body, route.model, reasoning_efforts=chat_reasoning_efforts(route))
             return await self._post_openai_chat(
                 request,
                 route,
@@ -2150,7 +2192,7 @@ class ShimServer:
             _log_upstream_status("byok-compact-openai-responses", route.slug, 200, message=f"summary_chars={len(summary)}")
             return summary, usage, None
         if route.is_openai_chat:
-            forwarded = responses_to_chat(compact_body, route.model)
+            forwarded = responses_to_chat(compact_body, route.model, reasoning_efforts=chat_reasoning_efforts(route))
             forwarded["stream"] = False
             upstream_response = await self._post_openai_chat(
                 request,
@@ -3842,7 +3884,7 @@ class ShimServer:
         if route.is_openai_responses:
             return await self._post_openai_responses(request, route, body)
         if route.is_openai_chat:
-            forwarded = responses_to_chat(body, route.model)
+            forwarded = responses_to_chat(body, route.model, reasoning_efforts=chat_reasoning_efforts(route))
             return await self._post_openai_chat(
                 request,
                 route,
@@ -3889,7 +3931,7 @@ class ShimServer:
             compact_body["stream"] = False
             return await self._post_openai_responses(request, route, compact_body)
         if route.is_openai_chat:
-            forwarded = responses_to_chat(compact_body, route.model)
+            forwarded = responses_to_chat(compact_body, route.model, reasoning_efforts=chat_reasoning_efforts(route))
             forwarded["stream"] = False
             response = await self._post_openai_chat(
                 request,

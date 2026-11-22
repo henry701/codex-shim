@@ -7,7 +7,6 @@ import pytest
 from dataclasses import replace
 
 from codex_shim.discover import (
-    LocalModelRecord,
     NOUS_PORTAL_TEMPLATE,
     NVIDIA_INTEGRATE_TEMPLATE,
     OPENROUTER_FREE_TEMPLATE,
@@ -28,7 +27,6 @@ from codex_shim.discover import (
     is_openrouter_free_model,
     is_zen_public_model,
     merge_discovered_models,
-    refresh_local_explicit_models,
 )
 from codex_shim.settings import ShimModel, byok_model_has_credentials
 
@@ -401,27 +399,6 @@ def test_fetch_zen_public_model_ids_falls_back_to_opencode_cli(monkeypatch):
         lambda prefix: ["big-pickle", "mimo-v2.5-free", "kimi-k2.6"] if prefix == "opencode" else [],
     )
     assert fetch_zen_public_model_ids() == ["big-pickle", "mimo-v2.5-free"]
-
-
-def test_refresh_local_explicit_models_uses_endpoint_name(monkeypatch):
-    local = ShimModel(
-        slug="local-llama",
-        model="stale-name.gguf",
-        display_name="Local Gemma 4 (llama.cpp)",
-        provider="generic-chat-completion-api",
-        base_url="http://127.0.0.1:28000/v1",
-        api_key="local",
-        raw={"discover": "local"},
-    )
-    monkeypatch.setattr(
-        "codex_shim.discover.fetch_local_openai_models",
-        lambda *_args, **_kwargs: [LocalModelRecord("qwen3-8b-q4.gguf", 65536)],
-    )
-    [refreshed] = refresh_local_explicit_models([local])
-    assert refreshed.model == "qwen3-8b-q4.gguf"
-    assert "Gemma" not in refreshed.display_name
-    assert refreshed.display_name.startswith("Local —")
-    assert refreshed.max_context_limit == 65536
 
 
 @pytest.mark.enable_model_discovery
@@ -852,14 +829,8 @@ def test_discovered_openrouter_free_maps_effort_variants(monkeypatch):
     assert route.raw["input_modalities"] == ["text"]
 
 
-def test_context_from_model_row_and_efforts_from_models_dev_row():
-    from codex_shim.discover import _context_from_model_row, _efforts_from_models_dev_row
-
-    assert _context_from_model_row({"context_length": 8192}) == 8192
-    assert _context_from_model_row({"max_context_length": "4096"}) == 4096
-    assert _context_from_model_row({"n_ctx": "nope", "meta": {"n_ctx_train": 2048}}) == 2048
-    assert _context_from_model_row({"meta": {"context_length": "bad"}}) is None
-    assert _context_from_model_row({}) is None
+def test_efforts_from_models_dev_row():
+    from codex_shim.discover import _efforts_from_models_dev_row
 
     efforts = _efforts_from_models_dev_row(
         {
@@ -880,37 +851,6 @@ def test_context_from_model_row_and_efforts_from_models_dev_row():
     assert "low" in efforts
     assert "high" in efforts
     assert "medium" in efforts
-
-
-def test_fetch_local_openai_models_parses_rows(monkeypatch):
-    from urllib.error import URLError
-
-    from codex_shim.discover import fetch_local_openai_models
-
-    monkeypatch.setattr(
-        "codex_shim.discover.fetch_http_json",
-        lambda url, headers=None, timeout=5.0: {
-            "data": [
-                {"id": "llama", "context_length": 8192},
-                {"id": ""},
-                "skip",
-                {"id": "phi", "meta": {"n_ctx": 2048}},
-            ]
-        },
-    )
-    records = fetch_local_openai_models("http://127.0.0.1:11434/v1", "local")
-    assert [row.model_id for row in records] == ["llama", "phi"]
-    assert records[0].max_context_limit == 8192
-    assert records[1].max_context_limit == 2048
-
-    monkeypatch.setattr("codex_shim.discover.fetch_http_json", lambda *args, **kwargs: [])
-    assert fetch_local_openai_models("http://127.0.0.1:11434/v1", "sk-test") == []
-
-    def boom(*args, **kwargs):
-        raise URLError("down")
-
-    monkeypatch.setattr("codex_shim.discover.fetch_http_json", boom)
-    assert fetch_local_openai_models("http://127.0.0.1:11434/v1", "ollama") == []
 
 
 def test_discovered_nvidia_text_only_maps_output_limit(monkeypatch):

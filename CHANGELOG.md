@@ -9,6 +9,19 @@ and this project does not yet follow semantic versioning (pre-1.0).
 
 ### Changed
 
+- Local llama.cpp routes are live. The shim probes `local_servers.endpoints`
+  (default `http://127.0.0.1:28000/v1` and `:28100/v1`) and lists a route only
+  while its `/health` passes, with the model id from `/v1/models`, the served
+  context from `/props` `default_generation_settings.n_ctx` (falling back to
+  `meta.n_ctx`, not `n_ctx_train`) and reasoning efforts from `/props`
+  `chat_template_caps`. Explicit local rows are hidden while their server is
+  down instead of staying listed with stale metadata. Probes use a 0.5s timeout
+  and a 10s cache, run in parallel, and are re-applied on every model-list
+  read, so `/v1/models` follows a server start or stop within seconds; `serve`
+  republishes the Desktop catalog when the live set changes (every 30s by
+  default). Routes discovered with efforts forward the selected
+  `reasoning.effort` as Chat Completions `reasoning_effort`.
+
 - The ChatGPT passthrough catalog is built from live sources only. The
   hardcoded `FALLBACK_CHATGPT_PASSTHROUGH_SLUGS` list (gpt-6-astra …
   gpt-5.2, codex-auto-review) is gone: model rows come from the ChatGPT

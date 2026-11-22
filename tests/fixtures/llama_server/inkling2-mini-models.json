@@ -1,0 +1,61 @@
+{
+  "models": [
+    {
+      "name": "/models/Inkling-2-Mini-UD-IQ3_XXS.gguf",
+      "model": "/models/Inkling-2-Mini-UD-IQ3_XXS.gguf",
+      "modified_at": "",
+      "size": "",
+      "digest": "",
+      "type": "model",
+      "description": "",
+      "tags": [
+        ""
+      ],
+      "capabilities": [
+        "completion"
+      ],
+      "parameters": "",
+      "details": {
+        "parent_model": "",
+        "format": "gguf",
+        "family": "",
+        "families": [
+          ""
+        ],
+        "parameter_size": "",
+        "quantization_level": ""
+      }
+    }
+  ],
+  "object": "list",
+  "data": [
+    {
+      "id": "/models/Inkling-2-Mini-UD-IQ3_XXS.gguf",
+      "aliases": [
+        "/models/Inkling-2-Mini-UD-IQ3_XXS.gguf"
+      ],
+      "tags": [],
+      "object": "model",
+      "architecture": {
+        "input_modalities": [
+          "text"
+        ],
+        "output_modalities": [
+          "text"
+        ]
+      },
+      "created": 1795313601,
+      "owned_by": "llamacpp",
+      "meta": {
+        "vocab_type": 2,
+        "n_vocab": 200058,
+        "n_ctx": 92160,
+        "n_ctx_train": 1048576,
+        "n_embd": 2304,
+        "n_params": 26070390272,
+        "size": 11651330816,
+        "ftype": "IQ3_XXS - 3.0625 bpw"
+      }
+    }
+  ]
+}

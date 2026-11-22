@@ -640,6 +640,49 @@ including bare strings. `provider: "ollama"` is normalized to
 `generic-chat-completion-api` with `http://127.0.0.1:11434/v1` when no base URL
 is supplied.
 
+### Live local servers (llama.cpp)
+
+Local routes follow the servers that are actually running. The shim probes a
+list of endpoints and lists a route only while its `GET /health` returns 200
+(a server without `/health`, such as Ollama, counts as up when `/v1/models`
+answers). A llama-server that is still loading (503) or stopped is hidden;
+there is no stale row.
+
+```jsonc
+{
+  "local_servers": {
+    "endpoints": ["http://127.0.0.1:28000/v1", "http://127.0.0.1:28100/v1"],
+    "slug": "local-llama",        // first live endpoint; others get "-<port>"
+    "probe_timeout_sec": 0.5,
+    "cache_ttl_sec": 10,          // probe results reused this long
+    "poll_interval_sec": 30       // serve: republish the Desktop catalog on change; 0 = off
+  }
+}
+```
+
+Without the block the shim probes those two default endpoints. Set
+`"local_servers": false` or `"discover": {"local": false}` to turn it off.
+Each live endpoint yields:
+
+- the model id from `/v1/models` (llama-server router mode lists every model;
+  extra ones get `-<model>` slugs);
+- the served context from `/props` `default_generation_settings.n_ctx`,
+  falling back to `/v1/models` `meta.n_ctx`, then `meta.n_ctx_train`;
+- reasoning efforts from `/props` `chat_template_caps`
+  (`supports_reasoning_effort`, `reasoning_effort_levels` minus
+  `reasoning_effort_rejected`), and reasoning summaries when the template
+  renders `reasoning_content` / thinking. The selected effort is forwarded as
+  Chat Completions `reasoning_effort`;
+- image input from `/props` `modalities.vision`.
+
+Explicit `models` rows on a local/private base URL behave the same way: they
+are probed, refreshed while up and hidden while down. An explicit row's
+`reasoning_efforts` wins over discovery, and `"discover": false` on a row keeps
+it static. The model list in `serve` re-applies the probes on every read, so a
+started or stopped server shows up in `/v1/models` and `/api/models` within
+`cache_ttl_sec`; the Desktop catalog file is republished within
+`poll_interval_sec` (Desktop rereads it on restart).
+
 Repeated `codex-shim enable`, `codex-shim app`, and `codex-shim model use ...`
 runs are idempotent: the shim-managed top-level keys,
 legacy `[model_providers.codex_shim]` block, and managed `[features]` block are
