@@ -64,6 +64,24 @@ and this project does not yet follow semantic versioning (pre-1.0).
 
 ### Fixed
 
+- Codex subagent history no longer leaks into the parent thread. A subagent
+  shares its parent's session key, and when a subagent message interrupted
+  the parent's in-flight response (`response.incomplete`, never cached), the
+  parent's next request missed the turn cache and MISS-FALLBACK replayed the
+  newest snapshot in the session, the subagent's, as the parent's history.
+  Snapshots now record their Codex thread and the fallback only reuses
+  snapshots from the requesting thread; untagged pre-existing cache files are
+  never used for it.
+
+- Interrupted chains now hit the turn cache instead of falling back. Responses
+  that end without completing (interrupted, incomplete, failed after output)
+  are cached in memory only, tagged with session and thread and bounded by
+  the existing in-memory limit, so a continuation replays the parent's history
+  plus the partial output (with synthesized outputs for unanswered tool
+  calls). Completed responses are still the only ones flushed to disk or
+  advancing the native upstream chain. All streaming paths share one
+  turn-cache store helper.
+
 - ChatGPT passthrough turns 400'd with ``The 'compaction_trigger' item must be
   the final input item`` after a compact-v2 turn. The conversation cache
   stored the compact request's ``compaction_trigger`` with the turn's output
