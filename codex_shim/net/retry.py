@@ -25,6 +25,14 @@ from .errors import (
     parse_resets_in_seconds,
     throttle_match_cause,
 )
+from .quota import (
+    DEFAULT_QUOTA_ABORT_AFTER,
+    QuotaNotice,
+    QuotaWaitAborted,
+    notify_quota_thinking,
+    quota_should_abort,
+    quota_wait_seconds,
+)
 from .sse import ClientDisconnected
 
 DEFAULT_ATTEMPTS = 3
@@ -89,6 +97,7 @@ class RetryPolicy:
     rate_limit_min: float = DEFAULT_RATE_LIMIT_MIN
     rate_limit_max: float = DEFAULT_RATE_LIMIT_MAX
     rate_limit_jitter: float = DEFAULT_RATE_LIMIT_JITTER
+    quota_abort_after: float = DEFAULT_QUOTA_ABORT_AFTER
 
     def delay_for(self, attempt: int) -> float:
         return self.backoff_base * (self.backoff_factor**attempt)
@@ -392,6 +401,7 @@ def retry_policy_from_env(**overrides: Any) -> RetryPolicy:
         rate_limit_min=rate_min,
         rate_limit_max=rate_max,
         rate_limit_jitter=_env_float("CODEX_SHIM_RETRY_RATE_LIMIT_JITTER", DEFAULT_RATE_LIMIT_JITTER),
+        quota_abort_after=_env_float("CODEX_SHIM_QUOTA_ABORT_AFTER", DEFAULT_QUOTA_ABORT_AFTER),
     )
     for key, value in overrides.items():
         setattr(policy, key, value)
@@ -435,7 +445,7 @@ def _header_get(headers: Any, name: str) -> str | None:
     return None
 
 
-def _parse_retry_after_value(raw: Any, *, now: float | None = None) -> float | None:
+def _retry_after_seconds(raw: Any, *, now: float | None = None, cap: float | None = MAX_RETRY_AFTER) -> float | None:
     if raw is None:
         return None
     if isinstance(raw, (int, float)):
@@ -452,7 +462,22 @@ def _parse_retry_after_value(raw: Any, *, now: float | None = None) -> float | N
                 return None
     if seconds < 0:
         return None
-    return min(MAX_RETRY_AFTER, seconds)
+    if cap is None:
+        return seconds
+    return min(cap, seconds)
+
+
+def _parse_retry_after_value(raw: Any, *, now: float | None = None) -> float | None:
+    return _retry_after_seconds(raw, now=now, cap=MAX_RETRY_AFTER)
+
+
+def uncapped_retry_after(response: Any = None, body: str | None = None) -> float | None:
+    """Retry-After without the rate-limit cap, so a multi-day quota reset stays visible."""
+    headers = getattr(response, "headers", None)
+    from_header = _retry_after_seconds(_header_get(headers, "Retry-After"), cap=None)
+    if from_header is not None:
+        return from_header
+    return parse_retry_after(response, body)
 
 
 def _http_date_retry_seconds(text: str, *, now: float | None = None) -> float | None:
@@ -517,6 +542,42 @@ def inferred_retry_after(
     return None
 
 
+def _upstream_error_message(body: str | None) -> str:
+    if not body:
+        return ""
+    try:
+        payload = json.loads(body)
+    except json.JSONDecodeError:
+        return body.strip()[:500]
+    if not isinstance(payload, dict):
+        return body.strip()[:500]
+    err = payload.get("error")
+    if isinstance(err, dict) and isinstance(err.get("message"), str):
+        return err["message"].strip()
+    message = payload.get("message")
+    if isinstance(message, str):
+        return message.strip()
+    return body.strip()[:500]
+
+
+def quota_notice_for(
+    policy: RetryPolicy,
+    *,
+    retry_after: float | None,
+    body: str | None,
+) -> QuotaNotice:
+    delay = quota_wait_seconds(retry_after=retry_after, body=body)
+    if delay is None:
+        delay = policy.rate_limit_max
+    abort_after = policy.quota_abort_after
+    return QuotaNotice(
+        wait_seconds=delay,
+        abort_after=abort_after,
+        abort=quota_should_abort(delay, abort_after),
+        upstream_message=_upstream_error_message(body),
+    )
+
+
 async def _handle_endless_throttle(
     url: str,
     kind: str,
@@ -530,14 +591,22 @@ async def _handle_endless_throttle(
     ws_session: Any = None,
     status: int | None = None,
 ) -> None:
-    resets = parse_resets_in_seconds(body) if kind == THROTTLE_QUOTA else None
-    delay = next_throttle_delay(
-        throttle,
-        kind,
-        policy,
-        retry_after=retry_after,
-        resets_in_seconds=resets,
-    )
+    notice: QuotaNotice | None = None
+    if kind == THROTTLE_QUOTA:
+        notice = quota_notice_for(policy, retry_after=retry_after, body=body)
+        delay = notice.wait_seconds
+        throttle.kind = THROTTLE_QUOTA
+        throttle.exponent = _cap_exponent(policy)
+        throttle.last_delay = delay
+    else:
+        resets = None
+        delay = next_throttle_delay(
+            throttle,
+            kind,
+            policy,
+            retry_after=retry_after,
+            resets_in_seconds=resets,
+        )
     logged_exponent = throttle.exponent - 1 if kind == THROTTLE_RATE_LIMIT else throttle.exponent
     log_throttle(
         origin=origin_key(url),
@@ -549,6 +618,15 @@ async def _handle_endless_throttle(
         ws_session=ws_session,
         cause=throttle_match_cause(status=status, body=body),
     )
+    if notice is not None:
+        await notify_quota_thinking(notice)
+        if notice.abort:
+            print(
+                f"[quota] abort wait={notice.wait_seconds:.0f}s "
+                f"threshold={notice.abort_after:.0f}s origin={origin_key(url)}",
+                flush=True,
+            )
+            raise QuotaWaitAborted(notice)
     await throttle_sleep(
         delay,
         origin=origin_key(url),
@@ -626,6 +704,8 @@ async def retry_aiohttp_post(
             content_type=content_type,
             body=error_text,
         )
+        if kind == THROTTLE_QUOTA:
+            retry_after = uncapped_retry_after(response, error_text)
         if _endless_kind(kind, policy):
             await _handle_endless_throttle(
                 url,
@@ -801,14 +881,25 @@ def request_urllib(
             kind = _kind_for_policy(policy, status=exc.code, body=decoded)
             _close_urllib_error(exc)
             if _endless_kind(kind, policy):
-                resets = parse_resets_in_seconds(decoded) if kind == THROTTLE_QUOTA else None
-                delay = next_throttle_delay(
-                    throttle,
-                    kind,
-                    policy,
-                    retry_after=retry_after,
-                    resets_in_seconds=resets,
-                )
+                if kind == THROTTLE_QUOTA:
+                    notice = quota_notice_for(
+                        policy,
+                        retry_after=uncapped_retry_after(exc, decoded),
+                        body=decoded,
+                    )
+                    delay = notice.wait_seconds
+                    throttle.kind = THROTTLE_QUOTA
+                    throttle.exponent = _cap_exponent(policy)
+                    throttle.last_delay = delay
+                else:
+                    notice = None
+                    delay = next_throttle_delay(
+                        throttle,
+                        kind,
+                        policy,
+                        retry_after=retry_after,
+                        resets_in_seconds=None,
+                    )
                 log_throttle(
                     origin=origin_key(url),
                     kind=kind,
@@ -820,6 +911,8 @@ def request_urllib(
                     request=id(throttle),
                     cause=throttle_match_cause(status=int(exc.code), body=decoded),
                 )
+                if notice is not None and notice.abort:
+                    raise QuotaWaitAborted(notice)
                 throttle_sleep_sync(delay, sleep_fn)
                 continue
             wait = state.next_wait(policy, retryable=kind == THROTTLE_TRANSPORT, retry_after=retry_after)

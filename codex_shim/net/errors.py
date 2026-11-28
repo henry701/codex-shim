@@ -73,11 +73,15 @@ _QUOTA_CODES = frozenset(
         "usage_limit_reached",
         "quota_exceeded",
         "quotaexceeded",
+        "gousagelimiterror",
     }
 )
 _STREAM_EVENT_TYPES = frozenset({"error", "ping", "pong"})
 _RATE_LIMIT_PHRASE = re.compile(r"(?i)(?<![a-z0-9])(?:rate limit|too many requests)(?![a-z0-9])")
 _QUOTA_PHRASE = re.compile(r"(?i)(?<![a-z0-9])usage limit(?![a-z0-9])")
+_RESET_IN_PHRASE = re.compile(
+    r"(?i)resets in\s+(?:(\d+)\s*d)?\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?"
+)
 
 
 def _json_object(body: str | None) -> dict[str, Any]:
@@ -203,6 +207,23 @@ def parse_resets_in_seconds(body: str | None) -> float | None:
                 if parsed.tzinfo is None:
                     parsed = parsed.replace(tzinfo=timezone.utc)
                 return max(0.0, parsed.timestamp() - _time.time())
+    return None
+
+
+def parse_reset_phrase_seconds(body: str | None) -> float | None:
+    """Seconds from a human reset phrase such as ``resets in 1d 23h``."""
+    if not body:
+        return None
+    messages = _error_messages(_json_object(body))
+    texts = messages or [body]
+    for text in texts:
+        match = _RESET_IN_PHRASE.search(text)
+        if match is None:
+            continue
+        days, hours, minutes, seconds = (int(part) if part else 0 for part in match.groups())
+        total = days * 86400 + hours * 3600 + minutes * 60 + seconds
+        if total > 0:
+            return float(total)
     return None
 
 

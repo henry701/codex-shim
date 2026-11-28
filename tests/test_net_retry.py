@@ -12,6 +12,7 @@ from codex_shim.net.errors import (
     is_retryable_exception,
     parse_upstream_error,
 )
+from codex_shim.net.quota import QuotaWaitAborted, quota_thinking_text, set_quota_thinking, reset_quota_thinking
 from codex_shim.net.retry import (
     RequestThrottle,
     RetryPolicy,
@@ -863,7 +864,7 @@ async def test_retry_aiohttp_post_success_does_not_sleep(monkeypatch):
     assert sleeps == []
 
 
-async def test_retry_aiohttp_post_quota_waits_max_endlessly(monkeypatch):
+async def test_retry_aiohttp_post_quota_aborts_when_reset_exceeds_five_hours(monkeypatch):
     sleeps: list[float] = []
 
     async def fake_sleep(seconds: float) -> None:
@@ -871,18 +872,19 @@ async def test_retry_aiohttp_post_quota_waits_max_endlessly(monkeypatch):
 
     monkeypatch.setattr("codex_shim.net.retry.asyncio.sleep", fake_sleep)
     session = _AiohttpSession(
-        [_AiohttpResponse(429, _quota_body(resets_in_seconds=600000), content_type="application/json")] * 2
-        + [_AiohttpResponse(200, "", "text/event-stream")]
+        [_AiohttpResponse(429, _quota_body(resets_in_seconds=600000), content_type="application/json")]
     )
-    posted = await retry_aiohttp_post(
-        session,
-        "https://chatgpt.com/backend-api/codex/responses",
-        json={"model": "x"},
-        policy=_rate_limit_policy(attempts=3),
-    )
-    assert posted.status == 200
-    assert session.calls == 3
-    assert sleeps == pytest.approx([3600.0, 3600.0], abs=0.05)
+    with pytest.raises(QuotaWaitAborted) as raised:
+        await retry_aiohttp_post(
+            session,
+            "https://chatgpt.com/backend-api/codex/responses",
+            json={"model": "x"},
+            policy=_rate_limit_policy(attempts=3),
+        )
+    assert session.calls == 1
+    assert sleeps == []
+    assert raised.value.notice.abort is True
+    assert raised.value.notice.wait_seconds == pytest.approx(600000.0)
 
 
 async def test_retry_aiohttp_post_quota_honors_short_reset(monkeypatch):
@@ -906,6 +908,59 @@ async def test_retry_aiohttp_post_quota_honors_short_reset(monkeypatch):
     )
     assert posted.status == 200
     assert sleeps == pytest.approx([90.0], abs=0.05)
+
+
+_OPENCODE_GO_QUOTA = json.dumps(
+    {
+        "type": "error",
+        "error": {
+            "type": "GoUsageLimitError",
+            "message": "OpenCode Go usage limit reached (weekly, resets in 1d 23h).",
+        },
+    }
+)
+
+
+async def test_retry_aiohttp_post_opencode_go_retry_after_aborts_and_notifies(monkeypatch):
+    sleeps: list[float] = []
+    notices = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    async def on_quota(notice) -> None:
+        notices.append(notice)
+
+    monkeypatch.setattr("codex_shim.net.retry.asyncio.sleep", fake_sleep)
+    token = set_quota_thinking(on_quota)
+    session = _AiohttpSession(
+        [
+            _AiohttpResponse(
+                429,
+                _OPENCODE_GO_QUOTA,
+                content_type="application/json",
+                headers={"Retry-After": "171753"},
+            )
+        ]
+    )
+    try:
+        with pytest.raises(QuotaWaitAborted) as raised:
+            await retry_aiohttp_post(
+                session,
+                "https://opencode.ai/inference/go/openai/v1/chat/completions",
+                json={"model": "qwen4-max"},
+                policy=_rate_limit_policy(),
+            )
+    finally:
+        reset_quota_thinking(token)
+    assert sleeps == []
+    assert raised.value.notice.wait_seconds == pytest.approx(171753.0)
+    assert notices and notices[0].abort is True
+    text = quota_thinking_text(notices[0])
+    assert text.startswith("[codex-shim] ")
+    assert "1d 23h" in text
+    assert "stopped" in text
+    assert "response.completed" not in text
 
 
 async def test_retry_aiohttp_post_gives_up_when_client_disconnects(monkeypatch):
@@ -1116,7 +1171,7 @@ def test_request_urllib_success_does_not_sleep():
     assert sleeps == []
 
 
-def test_request_urllib_quota_waits_max_then_succeeds():
+def test_request_urllib_quota_aborts_when_reset_exceeds_five_hours():
     sleeps: list[float] = []
     attempts = {"n": 0}
 
@@ -1132,16 +1187,17 @@ def test_request_urllib_quota_waits_max_then_succeeds():
             )
         return _Resp()
 
-    result = request_urllib(
-        "https://chatgpt.com/backend-api/codex/responses",
-        policy=_rate_limit_policy(),
-        urlopen_fn=fake_urlopen,
-        sleep_fn=sleeps.append,
-        ensure_json=True,
-    )
-    assert result.status == 200
-    assert attempts["n"] == 3
-    assert sleeps == pytest.approx([3600.0, 3600.0], abs=0.05)
+    with pytest.raises(QuotaWaitAborted) as raised:
+        request_urllib(
+            "https://chatgpt.com/backend-api/codex/responses",
+            policy=_rate_limit_policy(),
+            urlopen_fn=fake_urlopen,
+            sleep_fn=sleeps.append,
+            ensure_json=True,
+        )
+    assert attempts["n"] == 1
+    assert sleeps == []
+    assert raised.value.notice.wait_seconds == pytest.approx(600000.0)
 
 
 def test_request_urllib_503_does_not_seed_origin_gate():

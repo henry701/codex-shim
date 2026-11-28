@@ -7,6 +7,15 @@ and this project does not yet follow semantic versioning (pre-1.0).
 
 ## Unreleased
 
+### Fixed
+
+- OpenCode Go usage-limit responses (`GoUsageLimitError`, `Retry-After`)
+  were capped at 1 hour and retried forever, so Codex sat on "thinking"
+  across a multi-day reset. The shim now writes a `[codex-shim]` reasoning
+  summary and, when the advertised wait is longer than
+  `CODEX_SHIM_QUOTA_ABORT_AFTER` (default 5 hours), stops the request
+  without `response.completed`. Shorter resets still sleep and retry.
+
 ### Changed
 
 - Local llama.cpp routes are live. The shim probes `local_servers.endpoints`

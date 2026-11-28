@@ -6,6 +6,7 @@ import traceback
 from collections.abc import AsyncIterator
 from typing import Any, Protocol
 
+from .quota import QuotaWaitAborted, emit_quota_thinking, set_quota_thinking, reset_quota_thinking
 from .sse import (
     ClientDisconnected,
     DownstreamPinger,
@@ -52,6 +53,8 @@ class StreamGuard:
         self.upstream = upstream
         self.writer = DownstreamWriter(response) if response is not None else None
         self._pinger: DownstreamPinger | None = None
+        self._quota_thinking: dict = {"opened": False, "closed": False, "text": "", "output_index": 0}
+        self._quota_token = None
         self._owner_task: asyncio.Task[Any] | None = None
         self.started_at = time.monotonic()
         self.last_event_at = self.started_at
@@ -127,6 +130,7 @@ class StreamGuard:
         self._owner_task = asyncio.current_task()
         self.started_at = time.monotonic()
         self.last_event_at = self.started_at
+        self._quota_token = set_quota_thinking(self._on_quota_notice)
         if self.writer is not None:
             self.writer.activate()
             if self.keepalive:
@@ -148,6 +152,13 @@ class StreamGuard:
                 swallowed = True
             elif exc_type is asyncio.CancelledError:
                 print(f"[cancel] client disconnected during {self.label}", flush=True)
+            elif exc_type is QuotaWaitAborted:
+                print(
+                    f"[quota] stopped {self.label} without completing the turn "
+                    f"wait={exc.notice.wait_seconds:.0f}s threshold={exc.notice.abort_after:.0f}s",
+                    flush=True,
+                )
+                swallowed = True
             elif exc_type is not None:
                 traceback.print_exc()
                 print(
@@ -165,6 +176,9 @@ class StreamGuard:
             print(f"[cancel] client disconnected during {self.label}", flush=True)
             raise
         finally:
+            if self._quota_token is not None:
+                reset_quota_thinking(self._quota_token)
+                self._quota_token = None
             await self._stop_pinger()
             if self.upstream is not None:
                 await close_upstream(self.upstream)
@@ -181,6 +195,11 @@ class StreamGuard:
         if exc_type is asyncio.CancelledError:
             return False
         return swallowed
+
+    async def _on_quota_notice(self, notice) -> None:
+        if self.response is None:
+            return
+        await emit_quota_thinking(self.response, self._quota_thinking, notice)
 
     async def _complete_terminal(self) -> None:
         if self.response is None:

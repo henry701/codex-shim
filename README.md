@@ -847,7 +847,8 @@ Debug env knobs:
 | `CODEX_SHIM_RETRY_BACKOFF_BASE` | Initial transport / 5xx retry delay in seconds (default: `0.5`) |
 | `CODEX_SHIM_RETRY_BACKOFF_FACTOR` | Transport / 5xx exponential backoff multiplier (default: `2`) |
 | `CODEX_SHIM_RETRY_RATE_LIMIT_MIN` | Floor for upstream 429 / rate-limit waits in seconds (default: `60`). `Retry-After` below this still waits this long. |
-| `CODEX_SHIM_RETRY_RATE_LIMIT_MAX` | Cap for 429 / quota waits in seconds (default: `3600`). Rate-limit delays ramp from min to this cap, then stay there until 2xx or Desktop disconnects. Quota waits use this cap (or a shorter `resets_in_seconds`). |
+| `CODEX_SHIM_RETRY_RATE_LIMIT_MAX` | Cap for 429 rate-limit waits in seconds (default: `3600`). Rate-limit delays ramp from min to this cap, then stay there until 2xx or Desktop disconnects. |
+| `CODEX_SHIM_QUOTA_ABORT_AFTER` | Quota reset longer than this many seconds stops the request instead of sleeping (default: `18000`, 5 hours). Shorter resets, including `Retry-After`, are slept and then retried. Either way a `[codex-shim]` reasoning summary is written and the turn is not completed on abort. |
 | `CODEX_SHIM_RETRY_RATE_LIMIT_JITTER` | ± fraction applied to rate-limit waits (default: `0.2`). Quota waits are not jittered. |
 | `CODEX_SHIM_SSE_KEEPALIVE_INTERVAL` | Fixed downstream `{"type":"ping"}` interval in seconds (SSE and WebSocket). Unset uses a jittered 4–6s default. |
 | `CODEX_SHIM_KEEPALIVE_MIN` | Minimum seconds between background keepalives when the interval is jittered (default: `4`) |
