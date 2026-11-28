@@ -115,6 +115,26 @@ async def notify_quota_thinking(notice: QuotaNotice) -> None:
     await handler(notice)
 
 
+async def write_quota_abort_stream(response, *, model: str, notice: QuotaNotice) -> None:
+    """Open a Responses stream, write the thinking note, and do not complete the turn."""
+    created = int(time.time())
+    await write_sse(
+        response,
+        {
+            "type": "response.created",
+            "response": {
+                "id": f"resp_quota_{created}",
+                "object": "response",
+                "created_at": created,
+                "status": "in_progress",
+                "model": model,
+                "output": [],
+            },
+        },
+    )
+    await emit_quota_thinking(response, {}, notice)
+
+
 async def emit_quota_thinking(response, state: dict, notice: QuotaNotice) -> None:
     """Append a reasoning summary. Close the item only when the request is aborting."""
     text = quota_thinking_text(notice)

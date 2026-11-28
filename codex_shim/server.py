@@ -29,6 +29,7 @@ from .net.emitters import (
     WsRelayEmitter,
 )
 from .net.errors import chat_chunk_upstream_error, parse_upstream_error
+from .net.quota import QuotaWaitAborted, write_quota_abort_stream
 from .net.retry import retry_aiohttp_post, retry_policy_from_env
 from .net.sse import (
     ClientDisconnected,
@@ -1898,6 +1899,18 @@ class ShimServer:
         body = await request.json()
         _log_incoming_request("/v1/responses", body)
         body = await self._maybe_apply_auto_router(body)
+        try:
+            return await self._responses_after_route(request, body)
+        except QuotaWaitAborted as exc:
+            model = str(body.get("model") or "")
+            print(f"[quota] stopped /v1/responses model={model!r} without completing the turn", flush=True)
+            response = _sse_response()
+            await response.prepare(request)
+            await write_quota_abort_stream(response, model=model, notice=exc.notice)
+            await response.write_eof()
+            return response
+
+    async def _responses_after_route(self, request: web.Request, body: dict[str, Any]) -> web.StreamResponse:
         compaction_response = await self._maybe_handle_http_compaction_v2(request, body)
         if compaction_response is not None:
             return compaction_response

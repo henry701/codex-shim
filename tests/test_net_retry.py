@@ -12,7 +12,14 @@ from codex_shim.net.errors import (
     is_retryable_exception,
     parse_upstream_error,
 )
-from codex_shim.net.quota import QuotaWaitAborted, quota_thinking_text, set_quota_thinking, reset_quota_thinking
+from codex_shim.net.quota import (
+    QuotaNotice,
+    QuotaWaitAborted,
+    quota_thinking_text,
+    reset_quota_thinking,
+    set_quota_thinking,
+    write_quota_abort_stream,
+)
 from codex_shim.net.retry import (
     RequestThrottle,
     RetryPolicy,
@@ -961,6 +968,32 @@ async def test_retry_aiohttp_post_opencode_go_retry_after_aborts_and_notifies(mo
     assert "1d 23h" in text
     assert "stopped" in text
     assert "response.completed" not in text
+
+
+async def test_quota_abort_stream_is_thinking_without_a_terminal():
+    chunks: list[bytes] = []
+
+    class _Sink:
+        async def write(self, data: bytes) -> None:
+            chunks.append(data)
+
+    await write_quota_abort_stream(
+        _Sink(),
+        model="ocgo-qwen4-max",
+        notice=QuotaNotice(
+            wait_seconds=171753,
+            abort_after=18000,
+            abort=True,
+            upstream_message="OpenCode Go usage limit reached",
+        ),
+    )
+    text = b"".join(chunks).decode()
+    assert "response.created" in text
+    assert "response.reasoning_summary_text.delta" in text
+    assert "response.output_item.done" in text
+    assert "response.completed" not in text
+    assert "response.failed" not in text
+    assert "[codex-shim]" in text
 
 
 async def test_retry_aiohttp_post_gives_up_when_client_disconnects(monkeypatch):
