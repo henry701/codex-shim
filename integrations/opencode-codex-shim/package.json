@@ -1,0 +1,15 @@
+{
+  "name": "opencode-codex-shim",
+  "private": true,
+  "type": "module",
+  "exports": "./index.js",
+  "scripts": {
+    "typecheck": "tsc --noEmit -p .",
+    "test": "bun test",
+    "build": "bun build index.ts --target=bun --format=esm --outfile=dist/index.js",
+    "install-plugin": "bash install.sh"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.4"
+  }
+}

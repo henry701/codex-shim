@@ -16,6 +16,11 @@ and this project does not yet follow semantic versioning (pre-1.0).
   `CODEX_SHIM_QUOTA_ABORT_AFTER` (default 5 hours), stops the request
   without `response.completed`. Shorter resets still sleep and retry.
 
+- The OpenCode "Codex Shim" provider failed on OpenCode 2.4.5 with
+  `AI.Error.Authentication: Missing auth credential: apiKey`, because the
+  Responses package now requires an `apiKey` the plugin never set. The plugin
+  sends its `apiKey` option or the dummy `shim-local` (the shim ignores it).
+
 ### Changed
 
 - Local llama.cpp routes are live. The shim probes `local_servers.endpoints`
@@ -36,6 +41,12 @@ and this project does not yet follow semantic versioning (pre-1.0).
   llama-server is up; context and reasoning variants from `/props`; endpoints
   from `local_servers` in `models.json`). Tested against the same recorded
   llama-server fixtures as the Python suite.
+
+- `integrations/opencode-codex-shim/`: the OpenCode V2 "Codex Shim" provider
+  plugin now lives in this repo with tests (mocked `fetch` and catalog file,
+  fake timers for the 60s refresh) and an `install.sh` that builds and
+  installs it. `integrations/opencode-plugin-kit/` holds the types, helpers
+  and refresh loop it shares with `opencode-local-llama`.
 
 - The ChatGPT passthrough catalog is built from live sources only. The
   hardcoded `FALLBACK_CHATGPT_PASSTHROUGH_SLUGS` list (gpt-6-astra …

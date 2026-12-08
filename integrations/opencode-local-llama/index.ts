@@ -6,6 +6,20 @@
 import { existsSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { basename, join } from "node:path"
+import {
+  type JsonObject,
+  type ModelInfoBase,
+  type PluginContext as KitContext,
+  type ProviderEditor as KitEditor,
+  type ProviderInfo,
+  type Variant,
+  isObject,
+  positiveInt,
+  runInventory,
+  trimURL,
+} from "../opencode-plugin-kit/index"
+
+export type { ProviderInfo, Variant }
 
 export const PROVIDER_ID = "local"
 export const PROVIDER_NAME = "Local (llama.cpp)"
@@ -17,49 +31,12 @@ export const DEFAULT_OUTPUT_LIMIT = 32_768
 const DEFAULT_SHIM_SETTINGS = join(homedir(), ".codex-shim", "models.json")
 const TEMPLATE_REASONING_MARKERS = ["reasoning_content", "enable_thinking", "<think>"] as const
 
-type JsonObject = { readonly [key: string]: unknown }
-
-export interface Variant {
-  readonly id: string
-  readonly settings: { readonly reasoningEffort: string }
-}
-
-export interface ModelInfo {
-  readonly id: string
-  readonly modelID: string
-  readonly providerID: string
-  readonly name: string
-  readonly package: string
-  readonly settings: { readonly baseURL: string }
-  readonly compatibility?: { readonly reasoningField: string }
-  readonly capabilities: { readonly tools: boolean; readonly input: readonly string[]; readonly output: readonly string[] }
-  readonly variants: readonly Variant[]
-  readonly time: { readonly released: number }
-  readonly cost: readonly never[]
-  readonly status: "active"
-  readonly enabled: boolean
-  readonly limit: { readonly context: number; readonly output: number }
-}
-
-export interface ProviderInfo {
-  readonly id: string
-  readonly name: string
-  readonly activation: "enabled"
+export type ModelInfo = ModelInfoBase & {
   readonly package: string
   readonly settings: { readonly baseURL: string }
 }
-
-export interface ProviderEditor {
-  add(input: { info: ProviderInfo; models: readonly ModelInfo[] }): void
-}
-
-export interface PluginContext {
-  readonly options: Readonly<Record<string, unknown>>
-  readonly provider: {
-    transform(edit: (editor: ProviderEditor) => void): Promise<unknown> | unknown
-    reload(): Promise<void>
-  }
-}
+export type ProviderEditor = KitEditor<ModelInfo>
+export type PluginContext = KitContext<ModelInfo>
 
 export interface LocalPluginOptions {
   readonly endpoints: readonly string[]
@@ -81,18 +58,8 @@ export interface ServedModel {
   readonly reasoning: Reasoning
 }
 
-const isObject = (value: unknown): value is JsonObject =>
-  typeof value === "object" && value !== null && !Array.isArray(value)
-
-const positiveInt = (value: unknown): number | undefined => {
-  const parsed = typeof value === "string" ? Number(value) : value
-  return typeof parsed === "number" && Number.isInteger(parsed) && parsed > 0 ? parsed : undefined
-}
-
 const strings = (value: unknown): string[] =>
   Array.isArray(value) ? value.map((item) => String(item ?? "").trim().toLowerCase()).filter(Boolean) : []
-
-const trimURL = (url: string) => url.trim().replace(/\/+$/, "")
 
 const rootURL = (baseURL: string) => trimURL(baseURL).replace(/\/v1$/, "")
 
@@ -233,34 +200,12 @@ export function providerInfo(models: readonly ModelInfo[]): ProviderInfo {
 
 export default {
   id: PROVIDER_ID,
-  async setup(ctx: PluginContext) {
+  setup(ctx: PluginContext) {
     const options = resolveOptions(ctx.options)
-    const state = { models: await discover(options), refreshing: false, disposed: false }
-    let published = JSON.stringify(state.models)
-    await ctx.provider.transform((editor) => {
-      if (!state.models.length) return
-      editor.add({ info: providerInfo(state.models), models: state.models })
+    return runInventory(ctx, {
+      discover: () => discover(options),
+      refreshMs: options.refreshMs,
+      publish: (models, editor) => editor.add({ info: providerInfo(models as readonly ModelInfo[]), models }),
     })
-    const timer = setInterval(async () => {
-      if (state.refreshing) return
-      state.refreshing = true
-      try {
-        const next = await discover(options)
-        const signature = JSON.stringify(next)
-        if (state.disposed || signature === published) return
-        state.models = next
-        await ctx.provider.reload()
-        published = signature
-      } catch {
-        // keep the last published inventory; the next tick retries
-      } finally {
-        state.refreshing = false
-      }
-    }, options.refreshMs)
-    timer.unref()
-    return () => {
-      state.disposed = true
-      clearInterval(timer)
-    }
   },
 }
