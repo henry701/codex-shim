@@ -46,6 +46,9 @@ export interface PluginContext<Model extends ModelInfoBase = ModelInfoBase> {
   }
 }
 
+/** Output limit advertised when a model publishes none of its own. */
+export const DEFAULT_OUTPUT_LIMIT = 32_768
+
 export const isObject = (value: unknown): value is JsonObject =>
   typeof value === "object" && value !== null && !Array.isArray(value)
 

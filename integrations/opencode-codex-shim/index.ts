@@ -13,7 +13,10 @@ import {
   isObject,
   positiveInt,
   runInventory,
+  DEFAULT_OUTPUT_LIMIT,
 } from "../opencode-plugin-kit/index"
+
+export { DEFAULT_OUTPUT_LIMIT }
 
 export const PROVIDER_ID = "codex-shim"
 export const PROVIDER_NAME = "Codex Shim"
@@ -21,7 +24,6 @@ export const DEFAULT_BASE_URL = "http://127.0.0.1:8765/v1"
 export const PACKAGE = "@opencode/ai/providers/openai-compatible-responses"
 export const DEFAULT_API_KEY = "shim-local"
 export const DEFAULT_CONTEXT = 32_768
-export const DEFAULT_OUTPUT = 8_192
 export const REFRESH_MS = 60_000
 const DISCOVERY_TIMEOUT_MS = 5_000
 
@@ -34,10 +36,12 @@ export type Fetch = (url: URL, init: RequestInit) => Promise<Response>
 export interface PickerRow {
   readonly slug: string
   readonly displayName: string
+  readonly maxOutputTokens: number | undefined
 }
 
 interface CatalogEntry {
   readonly contextWindow: number | undefined
+  readonly maxOutputTokens: number | undefined
   readonly image: boolean
 }
 
@@ -58,7 +62,7 @@ export function parsePickerRows(body: unknown): PickerRow[] | undefined {
   const rows: PickerRow[] = []
   for (const row of body as unknown[]) {
     if (!isObject(row) || typeof row.slug !== "string" || !row.slug || typeof row.display_name !== "string") return undefined
-    rows.push({ slug: row.slug, displayName: row.display_name })
+    rows.push({ slug: row.slug, displayName: row.display_name, maxOutputTokens: positiveInt(row.max_output_tokens) })
   }
   return rows
 }
@@ -69,7 +73,11 @@ export function parseCatalog(body: unknown): Map<string, CatalogEntry> {
   for (const model of models) {
     if (!isObject(model) || typeof model.slug !== "string") continue
     const modalities: readonly unknown[] = Array.isArray(model.input_modalities) ? model.input_modalities : []
-    entries.set(model.slug, { contextWindow: positiveInt(model.context_window), image: modalities.includes("image") })
+    entries.set(model.slug, {
+      contextWindow: positiveInt(model.context_window),
+      maxOutputTokens: positiveInt(model.max_output_tokens),
+      image: modalities.includes("image"),
+    })
   }
   return entries
 }
@@ -84,6 +92,7 @@ function readCatalog(path: string): Map<string, CatalogEntry> {
 
 export function toModelInfo(row: PickerRow, entry: CatalogEntry | undefined): ModelInfo {
   const context = entry?.contextWindow ?? DEFAULT_CONTEXT
+  const output = row.maxOutputTokens ?? entry?.maxOutputTokens ?? DEFAULT_OUTPUT_LIMIT
   return {
     id: row.slug,
     modelID: row.slug,
@@ -95,7 +104,7 @@ export function toModelInfo(row: PickerRow, entry: CatalogEntry | undefined): Mo
     cost: [],
     status: "active",
     enabled: true,
-    limit: { context, output: Math.min(DEFAULT_OUTPUT, context) },
+    limit: { context, output: Math.min(output, context) },
   }
 }
 

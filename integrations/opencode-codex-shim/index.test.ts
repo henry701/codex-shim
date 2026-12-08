@@ -6,7 +6,7 @@ import plugin, {
   DEFAULT_API_KEY,
   DEFAULT_BASE_URL,
   DEFAULT_CONTEXT,
-  DEFAULT_OUTPUT,
+  DEFAULT_OUTPUT_LIMIT,
   PACKAGE,
   REFRESH_MS,
   type Fetch,
@@ -65,8 +65,8 @@ describe("options", () => {
 describe("payload parsing", () => {
   test("picker rows must all be {slug, display_name}", () => {
     expect(parsePickerRows(rows("a", "b"))).toEqual([
-      { slug: "a", displayName: "A" },
-      { slug: "b", displayName: "B" },
+      { slug: "a", displayName: "A", maxOutputTokens: undefined },
+      { slug: "b", displayName: "B", maxOutputTokens: undefined },
     ])
     expect(parsePickerRows([])).toEqual([])
     expect(parsePickerRows({ models: [] })).toBeUndefined()
@@ -80,8 +80,8 @@ describe("payload parsing", () => {
       models: [{ slug: "a", context_window: 1000, input_modalities: ["text", "image"] }, { slug: "b", context_window: -5 }, 7, { nope: 1 }],
     })
     expect([...parsed]).toEqual([
-      ["a", { contextWindow: 1000, image: true }],
-      ["b", { contextWindow: undefined, image: false }],
+      ["a", { contextWindow: 1000, maxOutputTokens: undefined, image: true }],
+      ["b", { contextWindow: undefined, maxOutputTokens: undefined, image: false }],
     ])
     expect(parseCatalog("junk").size).toBe(0)
     expect(parseCatalog({ models: "x" }).size).toBe(0)
@@ -124,13 +124,13 @@ describe("discover", () => {
       enabled: true,
       status: "active",
     })
-    expect(zeta).toMatchObject({ capabilities: { input: ["text", "image"] }, limit: { context: 400_000, output: DEFAULT_OUTPUT } })
-    expect(mid).toMatchObject({ capabilities: { input: ["text"] }, limit: { context: DEFAULT_CONTEXT, output: DEFAULT_OUTPUT } })
+    expect(zeta).toMatchObject({ capabilities: { input: ["text", "image"] }, limit: { context: 400_000, output: DEFAULT_OUTPUT_LIMIT } })
+    expect(mid).toMatchObject({ capabilities: { input: ["text"] }, limit: { context: DEFAULT_CONTEXT, output: DEFAULT_OUTPUT_LIMIT } })
   })
 
   test("defaults apply without a catalog file or CODEX_HOME catalog entry", async () => {
     const [model] = (await discover(BASE, respond(rows("solo")), catalog)) ?? []
-    expect(model?.limit).toEqual({ context: DEFAULT_CONTEXT, output: DEFAULT_OUTPUT })
+    expect(model?.limit).toEqual({ context: DEFAULT_CONTEXT, output: DEFAULT_OUTPUT_LIMIT })
     expect(model?.capabilities.input).toEqual(["text"])
     writeFileSync(catalog, "{not json")
     expect((await discover(BASE, respond(rows("solo")), catalog))?.[0]?.limit.context).toBe(DEFAULT_CONTEXT)
@@ -186,6 +186,41 @@ const mockShim = (initial: unknown, status = 200) => {
   const spy = spyOn(globalThis, "fetch").mockImplementation((async () => json(state.body, state.status)) as unknown as typeof fetch)
   return { state, spy }
 }
+
+describe("output limit", () => {
+  test("defaults to the shared 32768, no longer capped at 8192", () => {
+    expect(DEFAULT_OUTPUT_LIMIT).toBe(32_768)
+  })
+
+  test("uses the model's own max_output_tokens from the picker row or the catalog", async () => {
+    writeFileSync(catalog, JSON.stringify({ models: [{ slug: "cat", max_output_tokens: 16_384 }] }))
+    const found = await discover(BASE, respond([{ slug: "row", display_name: "Row", max_output_tokens: 2048 }, ...rows("cat", "none")]), catalog)
+    expect(found?.map((model) => [model.id, model.limit.output])).toEqual([
+      ["cat", 16_384],
+      ["none", 32_768],
+      ["row", 2048],
+    ])
+  })
+
+  test("the picker row wins over the catalog; invalid values are ignored; output never exceeds context", async () => {
+    writeFileSync(
+      catalog,
+      JSON.stringify({
+        models: [
+          { slug: "both", max_output_tokens: 16_384 },
+          { slug: "bad", max_output_tokens: -1 },
+          { slug: "small", context_window: 4096, max_output_tokens: 20_000 },
+        ],
+      }),
+    )
+    const found = await discover(BASE, respond([{ slug: "both", display_name: "Both", max_output_tokens: 1024 }, ...rows("bad", "small")]), catalog)
+    expect(found?.map((model) => [model.id, model.limit.context, model.limit.output])).toEqual([
+      ["bad", DEFAULT_CONTEXT, 32_768],
+      ["both", DEFAULT_CONTEXT, 1024],
+      ["small", 4096, 4096],
+    ])
+  })
+})
 
 describe("plugin lifecycle", () => {
   test("publishes the provider with the default apiKey and normalized baseURL", async () => {

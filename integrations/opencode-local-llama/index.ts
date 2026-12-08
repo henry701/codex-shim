@@ -17,7 +17,10 @@ import {
   positiveInt,
   runInventory,
   trimURL,
+  DEFAULT_OUTPUT_LIMIT,
 } from "../opencode-plugin-kit/index"
+
+export { DEFAULT_OUTPUT_LIMIT }
 
 export type { ProviderInfo, Variant }
 
@@ -27,7 +30,6 @@ export const PACKAGE = "@opencode/ai/providers/openai-compatible"
 export const DEFAULT_ENDPOINTS = ["http://127.0.0.1:28000/v1", "http://127.0.0.1:28100/v1"] as const
 export const DEFAULT_PROBE_TIMEOUT_MS = 500
 export const DEFAULT_REFRESH_MS = 15_000
-export const DEFAULT_OUTPUT_LIMIT = 32_768
 const DEFAULT_SHIM_SETTINGS = join(homedir(), ".codex-shim", "models.json")
 const TEMPLATE_REASONING_MARKERS = ["reasoning_content", "enable_thinking", "<think>"] as const
 

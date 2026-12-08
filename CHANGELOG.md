@@ -21,6 +21,13 @@ and this project does not yet follow semantic versioning (pre-1.0).
   Responses package now requires an `apiKey` the plugin never set. The plugin
   sends its `apiKey` option or the dummy `shim-local` (the shim ignores it).
 
+- The OpenCode "Codex Shim" provider capped every model's output at 8192.
+  The output limit is now the model's own `max_output_tokens` from the picker
+  row, else from the Desktop catalog entry, else the shared
+  `DEFAULT_OUTPUT_LIMIT` (32768), never more than the context. The constant
+  lives in `integrations/opencode-plugin-kit/` and is used by
+  `opencode-local-llama` too (already 32768 there).
+
 ### Changed
 
 - Local llama.cpp routes are live. The shim probes `local_servers.endpoints`
