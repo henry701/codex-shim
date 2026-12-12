@@ -6896,3 +6896,34 @@ def test_prepare_chatgpt_ws_preserves_prewarm_and_native_delta(tmp_path):
     assert delta["input"] == [delta_item]
     assert "parallel_tool_calls" not in delta
     assert "reasoning" not in delta
+
+
+def test_chatgpt_slug_lookups_avoid_live_models_fetch_on_hot_path(monkeypatch, tmp_path):
+    from codex_shim.settings import chatgpt_upstream_model, is_chatgpt_passthrough_slug
+
+    cache = _seed_chatgpt_models_cache(monkeypatch, tmp_path, "gpt-6.3-astra", "gpt-6.2-astra")
+    live_calls = 0
+
+    def fail_live(*_args, **_kwargs):
+        nonlocal live_calls
+        live_calls += 1
+        raise AssertionError("hot-path slug lookup must not block on live /models")
+
+    monkeypatch.setattr("codex_shim.discover.fetch_chatgpt_codex_backend_models", fail_live)
+    assert is_chatgpt_passthrough_slug("codex-gpt-6-3-astra", cache) is True
+    assert chatgpt_upstream_model("codex-gpt-6-3-astra", cache) == "gpt-6.3-astra"
+    assert is_chatgpt_passthrough_slug("codex-gpt-6-2-astra", cache) is True
+    assert chatgpt_upstream_model("codex-gpt-6-2-astra", cache) == "gpt-6.2-astra"
+    assert is_chatgpt_passthrough_slug("ocgo-qwen4-max", cache) is False
+    assert live_calls == 0
+
+
+def test_response_cancelled_is_terminal_on_ws_and_sse():
+    from codex_shim.net.emitters import ChatgptRelayEmitter
+    from codex_shim.ws_passthrough import _TERMINAL_EVENT_TYPES
+
+    assert "response.cancelled" in _TERMINAL_EVENT_TYPES
+    emitter = ChatgptRelayEmitter(model="codex-gpt-6-3-astra")
+    emitter.observe({"type": "response.cancelled", "response": {"id": "resp_1", "status": "cancelled"}})
+    assert emitter.saw_terminal is True
+    assert emitter.terminal_event == "response.cancelled"

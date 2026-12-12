@@ -148,6 +148,7 @@ from .header_passthrough import (
 from .ws_passthrough import (
     shim_error_message,
     CHATGPT_WS_URL,
+    WS_MAX_MSG_SIZE,
     WsPassthroughConnectError,
     WsPassthroughSession,
     await_ws_throttle,
@@ -1346,6 +1347,9 @@ class ShimServer:
                         parsed["model"] = upstream_model
                         raw_body = json.dumps(parsed, separators=(",", ":")).encode("utf-8")
 
+        started = time.monotonic()
+        query_keys = sorted(set(request.query.keys()))
+        query_note = f" query_keys={query_keys}" if query_keys else ""
         async with ClientSession(timeout=self.timeout) as session:
             async with session.request(
                 request.method,
@@ -1355,19 +1359,42 @@ class ShimServer:
                 allow_redirects=False,
             ) as upstream:
                 upstream_headers = observe_upstream_response(f"chatgpt-proxy:{tail}", upstream)
-                print(f"[chatgpt-proxy] {request.method} /v1/{tail} -> {upstream.status}", flush=True)
                 upstream_ct = (upstream.headers.get("Content-Type") or "").lower()
                 if "text/event-stream" in upstream_ct:
+                    print(
+                        f"[chatgpt-proxy] {request.method} /v1/{tail}{query_note} "
+                        f"req_bytes={len(raw_body)} status={upstream.status} ct={upstream_ct} stream=true",
+                        flush=True,
+                    )
                     response = web.StreamResponse(status=upstream.status)
                     apply_upstream_headers_to_response(response, upstream_headers)
                     await response.prepare(request)
+                    total_bytes = 0
                     async for chunk in upstream.content.iter_any():
                         if not chunk:
                             continue
+                        total_bytes += len(chunk)
                         await response.write(chunk)
                     await response.write_eof()
+                    elapsed_ms = int((time.monotonic() - started) * 1000)
+                    print(
+                        f"[chatgpt-proxy] {request.method} /v1/{tail} stream-end "
+                        f"resp_bytes={total_bytes} elapsed={elapsed_ms}ms",
+                        flush=True,
+                    )
                     return response
                 body = await upstream.read()
+                elapsed_ms = int((time.monotonic() - started) * 1000)
+                err_note = ""
+                if upstream.status >= 400 and body:
+                    preview = body[:300].decode("utf-8", "replace").replace("\n", " ")
+                    err_note = f" err={preview!r}"
+                print(
+                    f"[chatgpt-proxy] {request.method} /v1/{tail}{query_note} "
+                    f"req_bytes={len(raw_body)} status={upstream.status} ct={upstream_ct or '-'} "
+                    f"resp_bytes={len(body)} elapsed={elapsed_ms}ms{err_note}",
+                    flush=True,
+                )
                 response = web.Response(status=upstream.status, body=body)
                 apply_upstream_headers_to_response(response, upstream_headers)
                 return response
@@ -1380,7 +1407,8 @@ class ShimServer:
         access_token: str,
         account_id: str,
     ) -> web.WebSocketResponse:
-        client_ws = web.WebSocketResponse(compress=True, heartbeat=30)
+        started = time.monotonic()
+        client_ws = web.WebSocketResponse(compress=True, heartbeat=30, max_msg_size=WS_MAX_MSG_SIZE)
         await client_ws.prepare(request)
         headers = chatgpt_passthrough_ws_upstream_headers(
             request.headers,
@@ -1391,7 +1419,12 @@ class ShimServer:
         print(f"[chatgpt-proxy-ws] connecting {url}", flush=True)
         try:
             async with ClientSession(timeout=self.timeout) as session:
-                async with session.ws_connect(url, headers=headers, heartbeat=30) as upstream_ws:
+                async with session.ws_connect(
+                    url,
+                    headers=headers,
+                    heartbeat=30,
+                    max_msg_size=WS_MAX_MSG_SIZE,
+                ) as upstream_ws:
                     async def _client_to_upstream() -> None:
                         async for msg in client_ws:
                             if msg.type == WSMsgType.TEXT:
@@ -1418,6 +1451,8 @@ class ShimServer:
                     for task in pending:
                         task.cancel()
                     await asyncio.gather(*pending, return_exceptions=True)
+                    elapsed_ms = int((time.monotonic() - started) * 1000)
+                    print(f"[chatgpt-proxy-ws] closed url={url} elapsed={elapsed_ms}ms", flush=True)
         except Exception as exc:
             print(f"[chatgpt-proxy-ws] failed url={url} err={exc}", flush=True)
             if not client_ws.closed:
@@ -1456,7 +1491,7 @@ class ShimServer:
         raise web.HTTPBadGateway(text=f"Unsupported model provider: {route.provider}")
 
     async def responses_websocket(self, request: web.Request) -> web.WebSocketResponse:
-        ws = web.WebSocketResponse(compress=True, heartbeat=30)
+        ws = web.WebSocketResponse(compress=True, heartbeat=30, max_msg_size=WS_MAX_MSG_SIZE)
         await ws.prepare(request)
         passthrough: WsPassthroughSession | None = None
         holder: dict[str, WsPassthroughSession | None] = {"session": None}

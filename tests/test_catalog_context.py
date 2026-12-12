@@ -244,7 +244,7 @@ def test_catalog_context_preserves_astra_extended_max_context_truncation_and_nul
     updated = apply_catalog_context_to_entry(astra, tier=CATALOG_TIER_CHATGPT, settings=settings)
     assert updated["context_window"] == 244800
     assert updated["max_context_window"] == 784800
-    assert updated["auto_compact_token_limit"] is None
+    assert updated["auto_compact_token_limit"] == 195840
     assert updated["truncation_policy"] == {"mode": "tokens", "limit": 10000}
 
 

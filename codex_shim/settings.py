@@ -296,25 +296,48 @@ def chatgpt_passthrough_display_names(cache_path: Path | None = None) -> dict[st
     }
 
 
-def _chatgpt_catalog_slug_for_upstream(upstream: str, cache_path: Path | None = None) -> str | None:
-    for model in load_chatgpt_passthrough_catalog_models(cache_path):
+def _chatgpt_catalog_slug_for_upstream(
+    upstream: str,
+    cache_path: Path | None = None,
+    *,
+    skip_live: bool = False,
+) -> str | None:
+    for model in load_chatgpt_passthrough_catalog_models(cache_path, skip_live=skip_live):
         if str(model.get("_upstream_model") or "") == upstream:
             return str(model["slug"])
     return None
 
 
+def _looks_like_chatgpt_slug(slug: str) -> bool:
+    lower = slug.lower()
+    return lower.startswith(("codex-", "gpt-", "openai-gpt-"))
+
+
 def is_chatgpt_passthrough_slug(slug: str, cache_path: Path | None = None) -> bool:
     if slug.startswith("openai-gpt-"):
         return True
-    if slug in chatgpt_passthrough_slugs(cache_path):
+    if not _looks_like_chatgpt_slug(slug):
+        return False
+    # Check local cache first so hot-path request routing never blocks the
+    # event loop with a synchronous /models HTTP call on every turn.
+    if slug in chatgpt_passthrough_slugs(cache_path, skip_live=True):
         return True
-    return _chatgpt_catalog_slug_for_upstream(slug, cache_path) is not None
+    if _chatgpt_catalog_slug_for_upstream(slug, cache_path, skip_live=True) is not None:
+        return True
+    if slug in chatgpt_passthrough_slugs(cache_path, skip_live=False):
+        return True
+    return _chatgpt_catalog_slug_for_upstream(slug, cache_path, skip_live=False) is not None
 
 
 def chatgpt_catalog_slug(slug: str, cache_path: Path | None = None) -> str:
-    if slug in chatgpt_passthrough_slugs(cache_path):
+    if slug in chatgpt_passthrough_slugs(cache_path, skip_live=True):
         return slug
-    catalog_slug = _chatgpt_catalog_slug_for_upstream(slug, cache_path)
+    catalog_slug = _chatgpt_catalog_slug_for_upstream(slug, cache_path, skip_live=True)
+    if catalog_slug is not None:
+        return catalog_slug
+    if slug in chatgpt_passthrough_slugs(cache_path, skip_live=False):
+        return slug
+    catalog_slug = _chatgpt_catalog_slug_for_upstream(slug, cache_path, skip_live=False)
     if catalog_slug is not None:
         return catalog_slug
     if slug.startswith("openai-gpt-"):
@@ -325,11 +348,12 @@ def chatgpt_catalog_slug(slug: str, cache_path: Path | None = None) -> str:
 def chatgpt_upstream_model(slug: str, cache_path: Path | None = None) -> str:
     if slug.startswith("openai-gpt-"):
         return CHATGPT_UPSTREAM_DEFAULT
-    for model in load_chatgpt_passthrough_catalog_models(cache_path):
-        if str(model.get("slug") or "") == slug:
-            return str(model.get("_upstream_model") or CHATGPT_UPSTREAM_DEFAULT)
-    if _chatgpt_catalog_slug_for_upstream(slug, cache_path) is not None:
-        return slug
+    for skip_live in (True, False):
+        for model in load_chatgpt_passthrough_catalog_models(cache_path, skip_live=skip_live):
+            if str(model.get("slug") or "") == slug:
+                return str(model.get("_upstream_model") or CHATGPT_UPSTREAM_DEFAULT)
+        if _chatgpt_catalog_slug_for_upstream(slug, cache_path, skip_live=skip_live) is not None:
+            return slug
     return CHATGPT_UPSTREAM_DEFAULT
 
 

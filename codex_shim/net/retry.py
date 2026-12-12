@@ -767,6 +767,7 @@ async def retry_aiohttp_ws_connect(
     *,
     headers: Mapping[str, str] | None = None,
     heartbeat: float | None = None,
+    max_msg_size: int | None = None,
     policy: RetryPolicy | None = None,
     label: str = "",
     disconnect_fn: DisconnectFn | None = None,
@@ -783,6 +784,8 @@ async def retry_aiohttp_ws_connect(
         connect_kwargs["headers"] = headers
     if heartbeat is not None:
         connect_kwargs["heartbeat"] = heartbeat
+    if max_msg_size is not None:
+        connect_kwargs["max_msg_size"] = max_msg_size
     while True:
         if disconnect_fn is not None and disconnect_fn():
             _give_up(origin_key(url))

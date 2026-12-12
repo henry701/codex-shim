@@ -42,8 +42,11 @@ from .net.sse import ClientDisconnected
 CHATGPT_WS_URL = "wss://chatgpt.com/backend-api/codex/responses"
 SHIM_ERROR_PREFIX = "[codex-shim] "
 UPSTREAM_WS_HEARTBEAT = 30
+WS_MAX_MSG_SIZE = 64 * 1024 * 1024
 _VERSIONED_BASE_RE = re.compile(r"/v\d+$")
-_TERMINAL_EVENT_TYPES = frozenset({"response.completed", "response.failed", "response.incomplete", "error"})
+_TERMINAL_EVENT_TYPES = frozenset(
+    {"response.completed", "response.failed", "response.incomplete", "response.cancelled", "error"}
+)
 
 WS_FIRST_EVENT_TIMEOUT_ENV = "CODEX_SHIM_WS_FIRST_EVENT_TIMEOUT_SEC"
 WS_IDLE_TIMEOUT_ENV = "CODEX_SHIM_WS_IDLE_TIMEOUT_SEC"
@@ -317,6 +320,7 @@ class WsPassthroughSession:
                 url,
                 headers=headers,
                 heartbeat=UPSTREAM_WS_HEARTBEAT,
+                max_msg_size=WS_MAX_MSG_SIZE,
                 policy=retry_policy_from_env(),
                 label=f"ws-connect:{url}",
                 disconnect_fn=self.client_disconnected,

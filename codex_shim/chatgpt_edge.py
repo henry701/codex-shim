@@ -13,6 +13,7 @@ from .net.retry import (
     HttpPostResult,
     RetryPolicy,
     retry_aiohttp_post,
+    retry_policy_from_env,
 )
 
 HTML_SITE_DOWN_MARKERS = (
@@ -78,10 +79,15 @@ def is_retryable_chatgpt_edge(
 
 
 def _chatgpt_retry_policy(attempts: int, backoff_base: float, backoff_factor: float) -> RetryPolicy:
+    env_policy = retry_policy_from_env()
     return RetryPolicy(
         attempts=attempts,
         backoff_base=backoff_base,
         backoff_factor=backoff_factor,
+        rate_limit_min=env_policy.rate_limit_min,
+        rate_limit_max=env_policy.rate_limit_max,
+        rate_limit_jitter=env_policy.rate_limit_jitter,
+        quota_abort_after=env_policy.quota_abort_after,
         classify=is_retryable_chatgpt_edge,
     )
 

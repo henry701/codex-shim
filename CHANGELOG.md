@@ -27,9 +27,18 @@ and this project does not yet follow semantic versioning (pre-1.0).
   - Skipped input-pipeline rewriting on native WS deltas over reused upstream
     lanes and preserved native OpenAI `fc_*` / `call_*` function call IDs.
   - Fixed `catalog_context` so it never crushes extended `max_context_window`
-    (e.g. Astra's 872k vs 272k), never inflates upstream `truncation_policy`
-    limits (10k → 64k), never overwrites explicit upstream
-    `auto_compact_token_limit: null`, and honors `apply_to_tiers: []`.
+    (872k × 0.9 = 784.8k instead of 244.8k), never inflates upstream
+    `truncation_policy` limits (10k → 64k), keeps `auto_compact_token_limit`
+    computed from the modified context window, and honors `apply_to_tiers: []`.
+  - Avoided synchronous blocking `/models` HTTP fetches on hot-path
+    `is_chatgpt_passthrough_slug` / `chatgpt_upstream_model` routing lookups by
+    checking local cache first.
+  - Raised WebSocket `max_msg_size` from aiohttp's 4 MiB default to 64 MiB on
+    client and upstream WS sockets so large Astra contexts and multimodal frames
+    never hit `1009 Message Too Big`.
+  - Recognized `response.cancelled` as a terminal event on WS and SSE relays,
+    wired env retry policy into `chatgpt_edge`, and enriched `[chatgpt-proxy]`
+    logs with query keys, sizes, content-types, elapsed ms, and error previews.
 
 - OpenCode Go usage-limit responses (`GoUsageLimitError`, `Retry-After`)
   were capped at 1 hour and retried forever, so Codex sat on "thinking"

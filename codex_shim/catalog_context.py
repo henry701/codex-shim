@@ -188,9 +188,6 @@ def _write_context_fields(
 
     if override and override.auto_compact_token_limit is not None:
         updated["auto_compact_token_limit"] = override.auto_compact_token_limit
-    elif "auto_compact_token_limit" in entry and entry["auto_compact_token_limit"] is None:
-        # Explicit upstream null delegates auto-compact threshold to Codex/upstream.
-        updated["auto_compact_token_limit"] = None
     else:
         updated["auto_compact_token_limit"] = max(8_000, int(context * 0.8))
 
