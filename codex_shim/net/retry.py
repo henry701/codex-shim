@@ -22,7 +22,6 @@ from .errors import (
     close_http_response,
     is_retryable_exception,
     is_retryable_status,
-    parse_resets_in_seconds,
     throttle_match_cause,
 )
 from .quota import (

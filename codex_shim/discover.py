@@ -1070,34 +1070,7 @@ def _models_dev_model_cost_input(row: dict[str, Any]) -> float | None:
         return None
 
 
-def _parse_models_dev_opencode_free_ids(payload: Any) -> list[str]:
-    if not isinstance(payload, dict):
-        return []
-    provider = payload.get(MODELS_DEV_OPENCODE_PROVIDER)
-    if not isinstance(provider, dict):
-        return []
-    models = provider.get("models")
-    if not isinstance(models, dict):
-        return []
-    ids: list[str] = []
-    for model_key, row in models.items():
-        if not isinstance(row, dict):
-            continue
-        if _models_dev_model_status(row) == "deprecated":
-            continue
-        if _models_dev_model_cost_input(row) != 0:
-            continue
-        model_id = str(row.get("id") or model_key).strip()
-        if model_id:
-            ids.append(model_id)
-    return sorted(set(ids))
-
-
-def fetch_models_dev_opencode_free_model_ids() -> list[str]:
-    return _parse_models_dev_opencode_free_ids(fetch_models_dev_catalog())
-
-
-def _parse_models_dev_opencode_paid_ids(payload: Any) -> list[str]:
+def _parse_models_dev_opencode_ids(payload: Any, *, free: bool) -> list[str]:
     if not isinstance(payload, dict):
         return []
     provider = payload.get(MODELS_DEV_OPENCODE_PROVIDER)
@@ -1113,12 +1086,30 @@ def _parse_models_dev_opencode_paid_ids(payload: Any) -> list[str]:
         if _models_dev_model_status(row) == "deprecated":
             continue
         cost_input = _models_dev_model_cost_input(row)
-        if cost_input in (None, 0):
+        if free:
+            if cost_input != 0:
+                continue
+        elif cost_input in (None, 0):
             continue
         model_id = str(row.get("id") or model_key).strip()
-        if model_id and not is_zen_public_model(model_id):
-            ids.append(model_id)
+        if not model_id:
+            continue
+        if not free and is_zen_public_model(model_id):
+            continue
+        ids.append(model_id)
     return sorted(set(ids))
+
+
+def _parse_models_dev_opencode_free_ids(payload: Any) -> list[str]:
+    return _parse_models_dev_opencode_ids(payload, free=True)
+
+
+def fetch_models_dev_opencode_free_model_ids() -> list[str]:
+    return _parse_models_dev_opencode_free_ids(fetch_models_dev_catalog())
+
+
+def _parse_models_dev_opencode_paid_ids(payload: Any) -> list[str]:
+    return _parse_models_dev_opencode_ids(payload, free=False)
 
 
 def fetch_models_dev_opencode_paid_model_ids() -> list[str]:

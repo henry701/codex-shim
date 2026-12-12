@@ -159,10 +159,21 @@ class ChatgptConversationCache:
     the event loop is fine once eviction is O(1) instead of a full tree walk.
     """
 
-    def __init__(self, root: Path, *, max_memory_entries: int | None = None) -> None:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        max_memory_entries: int | None = None,
+        max_responses_per_session: int | None = None,
+    ) -> None:
         self.root = root.expanduser()
         self._max_memory_entries = (
             max_memory_entries if max_memory_entries is not None else configured_max_memory_entries()
+        )
+        self._max_responses_per_session = (
+            max_responses_per_session
+            if max_responses_per_session is not None
+            else _MAX_CACHED_RESPONSES_PER_SESSION
         )
         self._memory: OrderedDict[tuple[str, str], list[Any]] = OrderedDict()
         self._disk: OrderedDict[tuple[str, str], int] = OrderedDict()
@@ -387,7 +398,7 @@ class ChatgptConversationCache:
 
     def _evict_locked(self) -> None:
         for session_key, count in list(self._session_counts.items()):
-            while count > _MAX_CACHED_RESPONSES_PER_SESSION:
+            while count > self._max_responses_per_session:
                 victim = next((key for key in self._disk if key[0] == session_key), None)
                 if victim is None:
                     break

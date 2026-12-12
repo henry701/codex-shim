@@ -108,21 +108,21 @@ def test_latest_returns_most_recent_put_for_session(tmp_path: Path):
 
 
 def test_eviction_removes_oldest_by_mtime(tmp_path: Path):
-    cache = ChatgptConversationCache(tmp_path)
+    cache = ChatgptConversationCache(tmp_path, max_responses_per_session=16)
     session_dir = tmp_path / sanitize_path_segment("sess-1")
     session_dir.mkdir(parents=True)
     paths: list[Path] = []
-    for index in range(1025):
+    for index in range(17):
         response_id = f"resp_{index:04d}"
         path = session_dir / sanitize_response_filename(response_id)
         path.write_text(json.dumps({"version": 1, "items": [{"n": index}]}))
         paths.append(path)
-        time.sleep(0.001)
+        time.sleep(0.002)
     cache.put("sess-1", "resp_new", [{"content": "new"}], terminal=True)
     remaining = {path.name for path in session_dir.glob("*.json")}
     assert sanitize_response_filename("resp_0000") not in remaining
     assert sanitize_response_filename("resp_new") in remaining
-    assert len(remaining) == 1024
+    assert len(remaining) == 16
 
 
 def test_restart_survival_reads_disk(tmp_path: Path):

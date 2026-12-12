@@ -37,5 +37,16 @@ jobs:
           bash -n scripts/codex_exec_smoke.sh
       - name: Ruff
         run: uv run ruff check codex_shim lint tests
-      - name: Run tests
-        run: uv run pytest tests/ -q --cov=codex_shim --cov-fail-under=95
+      - name: Run tests (strict >=95% coverage)
+        run: uv run pytest tests/ -m "not integration" -q --cov=codex_shim --cov-report=term-missing:skip-covered --cov-fail-under=95
+
+  dry:
+    name: jscpd (<=1.0% duplication)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Check code duplication
+        run: npx --yes jscpd@4 --config .jscpd.json --exitCode 1

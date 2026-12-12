@@ -48,6 +48,7 @@ def test_discover_openrouter_alias_respects_openrouter_key(monkeypatch):
 
 
 def test_paid_zen_not_discovered_without_api_key(monkeypatch):
+    monkeypatch.delenv("OPENCODE_API_KEY", raising=False)
     monkeypatch.setattr("codex_shim.discover.fetch_models_dev_opencode_free_model_ids", lambda: [])
     monkeypatch.setattr(
         "codex_shim.discover.fetch_zen_paid_model_ids",

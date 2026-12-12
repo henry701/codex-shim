@@ -7022,6 +7022,20 @@ async def test_catchall_proxy_refreshes_expired_token_on_401_and_streams_sse(mon
         await shim_client.close()
 
 
+def test_quota_helpers_cover_short_waits_and_empty_delay():
+    from codex_shim.net.quota import QuotaNotice, format_delay, quota_thinking_text, quota_wait_seconds
+
+    assert quota_wait_seconds() is None
+    assert format_delay(0) == "0s"
+    assert format_delay(45) == "45s"
+    assert format_delay(125) == "2m 5s"
+    text = quota_thinking_text(
+        QuotaNotice(wait_seconds=120, abort_after=18000, abort=False, upstream_message="short quota")
+    )
+    assert text.startswith("[codex-shim] short quota")
+    assert "will wait and then retry" in text
+
+
 @pytest.mark.asyncio
 async def test_chatgpt_ws_connect_401_refreshes_token_and_retries_ws(monkeypatch, tmp_path):
     from unittest.mock import AsyncMock, MagicMock
@@ -7078,3 +7092,135 @@ async def test_chatgpt_ws_connect_401_refreshes_token_and_retries_ws(monkeypatch
     assert handled is True
     http_fallback.assert_not_awaited()
     assert [h["Authorization"] for h in seen_headers] == ["Bearer old-tok", "Bearer new-tok"]
+
+
+@pytest.mark.asyncio
+async def test_catchall_proxy_ws_relays_text_and_binary_and_handles_connect_error(monkeypatch, tmp_path):
+    from aiohttp import WSMsgType
+
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(json.dumps({"tokens": {"access_token": "tok-ws", "account_id": "acct-1"}}))
+    monkeypatch.setattr("codex_shim.server.DEFAULT_CODEX_AUTH", auth_file)
+
+    async def upstream_ws_handler(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        async for msg in ws:
+            if msg.type == WSMsgType.TEXT:
+                await ws.send_str(f"echo:{msg.data}")
+            elif msg.type == WSMsgType.BINARY:
+                await ws.send_bytes(b"bin:" + msg.data)
+                await ws.close()
+                break
+        return ws
+
+    upstream_app = web.Application()
+    upstream_app.router.add_get("/backend-api/codex/realtime/calls", upstream_ws_handler)
+    upstream_client = TestClient(TestServer(upstream_app))
+    await upstream_client.start_server()
+    upstream_ws_url = str(upstream_client.make_url("/backend-api/codex/realtime/calls")).replace("http://", "ws://", 1)
+
+    orig_ws_connect = ClientSession.ws_connect
+
+    def fake_ws_connect(self, url, *args, **kwargs):
+        if str(url).startswith("wss://chatgpt.com/backend-api/codex/realtime/calls"):
+            return orig_ws_connect(self, upstream_ws_url, *args, **kwargs)
+        if str(url).startswith("wss://chatgpt.com/backend-api/codex/realtime/broken"):
+            raise RuntimeError("boom-ws")
+        return orig_ws_connect(self, url, *args, **kwargs)
+
+    monkeypatch.setattr("codex_shim.server.ClientSession.ws_connect", fake_ws_connect)
+    settings = tmp_path / "settings.json"
+    settings.write_text("{}")
+    shim_client = TestClient(TestServer(ShimServer(settings).app()))
+    await shim_client.start_server()
+    try:
+        async with shim_client.ws_connect("/v1/realtime/calls?model=gpt-6.3-astra") as ws:
+            await ws.send_str("hello")
+            m1 = await ws.receive()
+            assert m1.type == WSMsgType.TEXT and m1.data == "echo:hello"
+            await ws.send_bytes(b"xyz")
+            m2 = await ws.receive()
+            assert m2.type == WSMsgType.BINARY and m2.data == b"bin:xyz"
+
+        async with shim_client.ws_connect("/v1/realtime/broken") as ws:
+            close_msg = await ws.receive()
+            assert close_msg.type in {WSMsgType.CLOSE, WSMsgType.CLOSED}
+
+        # Missing auth returns 401 on catch-all proxy.
+        auth_file.unlink()
+        r401 = await shim_client.get("/v1/alpha/history/v2")
+        assert r401.status == 401
+    finally:
+        await shim_client.close()
+        await upstream_client.close()
+
+
+@pytest.mark.asyncio
+async def test_late_response_interrupt_without_upstream_lane_is_ignored_cleanly(tmp_path):
+    settings = tmp_path / "settings.json"
+    settings.write_text("{}")
+    shim_client = TestClient(TestServer(ShimServer(settings).app()))
+    await shim_client.start_server()
+    try:
+        async with shim_client.ws_connect("/v1/responses") as ws:
+            # Late interrupt with no active upstream lane must not trigger a 400 error frame.
+            await ws.send_json({"type": "response.interrupt"})
+            # Unknown non-interrupt frame still returns 400.
+            await ws.send_json({"type": "unknown.frame"})
+            reply = await ws.receive_json()
+            assert reply["type"] == "error"
+            assert reply["status"] == 400
+            assert "unknown.frame" in reply["error"]["message"]
+    finally:
+        await shim_client.close()
+
+
+@pytest.mark.asyncio
+async def test_chatgpt_passthrough_http_401_triggers_oauth_refresh_and_retries(monkeypatch, tmp_path):
+    _seed_chatgpt_models_cache(monkeypatch, tmp_path, "gpt-6.3-astra")
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(json.dumps({"tokens": {"access_token": "expired-http", "account_id": "acct-1"}}))
+    monkeypatch.setattr("codex_shim.server.DEFAULT_CODEX_AUTH", auth_file)
+    monkeypatch.setattr("codex_shim.discover.refresh_codex_auth_tokens", lambda _p: (
+        auth_file.write_text(json.dumps({"tokens": {"access_token": "fresh-http", "account_id": "acct-1"}})) or True
+    ))
+
+    seen_auth: list[str] = []
+
+    class FakeResp:
+        def __init__(self, status: int, payload: dict[str, Any]):
+            self.status = status
+            self.content_type = "application/json"
+            self.headers = {}
+            self._payload = payload
+
+        async def text(self) -> str:
+            return json.dumps(self._payload)
+
+        async def json(self, content_type=None):
+            return self._payload
+
+        def release(self):
+            pass
+
+    async def fake_post(self, url, json=None, headers=None):
+        seen_auth.append((headers or {}).get("Authorization", ""))
+        if seen_auth[-1] == "Bearer expired-http":
+            return FakeResp(401, {"error": {"message": "expired"}})
+        return FakeResp(200, {"id": "resp_ok", "model": "gpt-6.3-astra", "output": []})
+
+    monkeypatch.setattr("codex_shim.server.ClientSession.post", fake_post)
+    settings = tmp_path / "settings.json"
+    settings.write_text("{}")
+    shim_client = TestClient(TestServer(ShimServer(settings).app()))
+    await shim_client.start_server()
+    try:
+        resp = await shim_client.post(
+            "/v1/responses",
+            json={"model": "codex-gpt-6-3-astra", "input": "hi"},
+        )
+        assert resp.status == 200
+        assert seen_auth == ["Bearer expired-http", "Bearer fresh-http"]
+    finally:
+        await shim_client.close()

@@ -791,23 +791,14 @@ class ShimServer:
         usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else None
         return SummarizationAttemptResult(summary=summary, usage=usage)
 
-    async def _compaction_summarization_byok(
+    async def _run_byok_compaction_summarization(
         self,
         request: CompactionRequest,
         prepared: PreparedInput,
-        native_message: str,
+        *,
+        fallback_body: dict[str, Any],
+        log_route: str,
     ) -> SummarizationAttemptResult:
-        route = request.route
-        if route is None:
-            route = await self._route(request.body)
-        resolver = CompactionModelResolver(
-            request.settings,
-            route_fn=self._route,
-            has_credentials_fn=byok_model_has_credentials,
-        )
-        resolved = await resolver.resolve(requested_slug=request.requested_slug, body=request.body)
-        summarization_slug = resolved.summarization_slug
-        fallback_body = {**request.body, "model": summarization_slug}
         route = await self._route(fallback_body)
         tool_types = request.tool_types or responses_tool_type_map(request.body.get("tools"))
         tool_resolve = request.tool_resolve or responses_tool_resolve_map(request.body.get("tools"))
@@ -820,7 +811,7 @@ class ShimServer:
             session_key=request.session_key,
         )
         log_compaction_upstream_body(
-            route="summarization-byok",
+            route=log_route,
             phase="fallback-request",
             input_items=compact_body.get("input") or [],
             model=route.slug,
@@ -841,6 +832,28 @@ class ShimServer:
             )
         return SummarizationAttemptResult(summary=summary, usage=usage)
 
+    async def _compaction_summarization_byok(
+        self,
+        request: CompactionRequest,
+        prepared: PreparedInput,
+        native_message: str,
+    ) -> SummarizationAttemptResult:
+        route = request.route
+        if route is None:
+            route = await self._route(request.body)
+        resolver = CompactionModelResolver(
+            request.settings,
+            route_fn=self._route,
+            has_credentials_fn=byok_model_has_credentials,
+        )
+        resolved = await resolver.resolve(requested_slug=request.requested_slug, body=request.body)
+        return await self._run_byok_compaction_summarization(
+            request,
+            prepared,
+            fallback_body={**request.body, "model": resolved.summarization_slug},
+            log_route="summarization-byok",
+        )
+
     async def _compaction_tertiary_byok(
         self,
         request: CompactionRequest,
@@ -848,39 +861,12 @@ class ShimServer:
         native_message: str,
         tertiary_slug: str,
     ) -> SummarizationAttemptResult:
-        fallback_body = {**request.body, "model": tertiary_slug, "input": prepared.summarization_input}
-        route = await self._route(fallback_body)
-        tool_types = request.tool_types or responses_tool_type_map(request.body.get("tools"))
-        tool_resolve = request.tool_resolve or responses_tool_resolve_map(request.body.get("tools"))
-        compact_body = build_byok_compact_body(
+        return await self._run_byok_compaction_summarization(
+            request,
             prepared,
-            body=fallback_body,
-            upstream_model=route.model,
-            for_summarization=True,
-            settings=request.settings,
-            session_key=request.session_key,
+            fallback_body={**request.body, "model": tertiary_slug, "input": prepared.summarization_input},
+            log_route="tertiary-byok",
         )
-        log_compaction_upstream_body(
-            route="tertiary-byok",
-            phase="fallback-request",
-            input_items=compact_body.get("input") or [],
-            model=route.slug,
-            sanitization_dropped=prepared.stats.get("sanitization_dropped", 0),
-            sanitization_preserved=prepared.stats.get("sanitization_preserved", 0),
-        )
-        summary, usage, error_response = await self._fetch_byok_compact_summary(
-            request.http_request,
-            route,
-            compact_body,
-            tool_types=tool_types,
-            tool_resolve=tool_resolve,
-        )
-        if error_response is not None:
-            return SummarizationAttemptResult(
-                error_response=error_response,
-                upstream_context=byok_upstream_context(route),
-            )
-        return SummarizationAttemptResult(summary=summary, usage=usage)
 
     async def _run_compaction_orchestrator(
         self,
@@ -4369,30 +4355,31 @@ class ShimServer:
             return _request_disconnected(request)
 
         policy = retry_policy_from_env()
+        label = f"byok-openai-responses:{route.slug}"
+
+        async def _post_responses(session: ClientSession) -> Any:
+            return await retry_aiohttp_post(
+                session,
+                url,
+                json=forwarded,
+                headers=headers,
+                policy=policy,
+                label=label,
+                disconnect_fn=disconnect_fn,
+            )
+
+        def _handle_upstream_error(posted: Any, *, stream: bool) -> tuple[str, str]:
+            observe_upstream_response(label, posted.response)
+            text = posted.error_text or ""
+            log_upstream_response(label, url, posted.status, text, request_body=forwarded, stream=stream)
+            return parse_upstream_error(text, posted.status)
+
         async with ClientSession(timeout=self.timeout) as session:
             if not forwarded.get("stream"):
-                posted = await retry_aiohttp_post(
-                    session,
-                    url,
-                    json=forwarded,
-                    headers=headers,
-                    policy=policy,
-                    label=f"byok-openai-responses:{route.slug}",
-                    disconnect_fn=disconnect_fn,
-                )
+                posted = await _post_responses(session)
                 upstream = posted.response
                 if posted.status >= 400:
-                    observe_upstream_response(f"byok-openai-responses:{route.slug}", upstream)
-                    text = posted.error_text or ""
-                    log_upstream_response(
-                        f"byok-openai-responses:{route.slug}",
-                        url,
-                        posted.status,
-                        text,
-                        request_body=forwarded,
-                        stream=False,
-                    )
-                    code, message = parse_upstream_error(text, posted.status)
+                    code, message = _handle_upstream_error(posted, stream=False)
                     error = web.json_response(
                         _responses_error_payload(route.slug, code, message),
                         status=posted.status,
@@ -4440,33 +4427,15 @@ class ShimServer:
             async with StreamGuard(
                 response,
                 emitter,
-                label=f"byok-openai-responses:{route.slug}",
+                label=label,
             ) as guard:
-                posted = await retry_aiohttp_post(
-                    session,
-                    url,
-                    json=forwarded,
-                    headers=headers,
-                    policy=policy,
-                    label=f"byok-openai-responses:{route.slug}",
-                    disconnect_fn=disconnect_fn,
-                )
+                posted = await _post_responses(session)
                 upstream = posted.response
                 if posted.status >= 400:
-                    observe_upstream_response(f"byok-openai-responses:{route.slug}", upstream)
-                    text = posted.error_text or ""
-                    log_upstream_response(
-                        f"byok-openai-responses:{route.slug}",
-                        url,
-                        posted.status,
-                        text,
-                        request_body=forwarded,
-                        stream=True,
-                    )
-                    code, message = parse_upstream_error(text, posted.status)
+                    code, message = _handle_upstream_error(posted, stream=True)
                     await emitter.fail(response, message, code=code)
                     return response
-                observe_upstream_response(f"byok-openai-responses:{route.slug}", upstream)
+                observe_upstream_response(label, upstream)
                 log_upstream_response(
                     f"byok-openai-responses:{route.slug}",
                     url,
