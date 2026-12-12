@@ -256,23 +256,25 @@ def load_chatgpt_passthrough_catalog_models(
     published_models = _load_published_chatgpt_catalog_models(catalog_path)
     merged = _merge_upstream_model_lists(cache_models, published_models)
     if merged:
-        sources = []
-        if cache_models:
-            sources.append("models_cache.json")
-        if published_models:
-            sources.append("published custom_model_catalog.json")
-        logger.warning(
-            "ChatGPT Codex backend /models unavailable; falling back to %s "
-            "(%s upstream models; often needed when ExecStartPre sync-desktop races token refresh)",
-            " + ".join(sources),
-            len(merged),
-        )
+        if not skip_live:
+            sources = []
+            if cache_models:
+                sources.append("models_cache.json")
+            if published_models:
+                sources.append("published custom_model_catalog.json")
+            logger.warning(
+                "ChatGPT Codex backend /models unavailable; falling back to %s "
+                "(%s upstream models; often needed when ExecStartPre sync-desktop races token refresh)",
+                " + ".join(sources),
+                len(merged),
+            )
         return _entries_from_upstream_models(merged)
 
-    logger.warning(
-        "ChatGPT Codex backend /models unavailable and no local chatgpt catalog/cache; "
-        "serving only the passthrough route default until the next /models refresh succeeds"
-    )
+    if not skip_live:
+        logger.warning(
+            "ChatGPT Codex backend /models unavailable and no local chatgpt catalog/cache; "
+            "serving only the passthrough route default until the next /models refresh succeeds"
+        )
     # No hardcoded catalog rows: speculative slugs (astra/terra/sol/…) go stale.
     # The route default is kept because the passthrough route exists regardless
     # of the listing; it is the shim's configured default upstream, not a guess.

@@ -50,16 +50,19 @@ def test_default_chatgpt_codex_client_version_meets_gpt_6_astra_minimum():
     assert _client_version_parts(DEFAULT_CHATGPT_CODEX_CLIENT_VERSION) >= (0, 162, 1)
 
 
-def test_no_source_chatgpt_passthrough_serves_only_route_default(tmp_path):
+def test_no_source_chatgpt_passthrough_serves_only_route_default(tmp_path, caplog):
     # Live sources only: when the backend listing and every cache are
     # unavailable, no speculative slugs are invented — just the passthrough
     # route default, which exists regardless of the catalog listing.
-    rows = load_chatgpt_passthrough_catalog_models(
-        tmp_path / "missing-cache.json",
-        catalog_path=tmp_path / "missing-catalog.json",
-        skip_live=True,
-    )
+    with caplog.at_level(logging.WARNING, logger="codex_shim.settings"):
+        rows = load_chatgpt_passthrough_catalog_models(
+            tmp_path / "missing-cache.json",
+            catalog_path=tmp_path / "missing-catalog.json",
+            skip_live=True,
+        )
     assert [row["slug"] for row in rows] == ["codex-gpt-5-5"]
+    # skip_live=True is an intentional cache-only read, not a /models outage.
+    assert not caplog.records
 
 
 @pytest.mark.parametrize(
