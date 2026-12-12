@@ -153,3 +153,56 @@ def test_unreadable_snapshot_has_no_thread_owner(tmp_path):
     reloaded.stats()
     next(tmp_path.rglob("resp_gone.json")).unlink()
     assert reloaded.latest(_SESSION, thread_id="thread-parent") is None
+
+
+def test_underscore_headers_and_prompt_cache_key_fallback():
+    scope = cache_scope_from_headers({"session_id": "sess-under", "thread_id": "thr-under"})
+    assert scope.session_key == "sess-under"
+    assert scope.thread_id == "thr-under"
+
+    fallback = cache_scope_from_headers({}, fallback_key="prompt-key-1")
+    assert fallback.session_key == "prompt-key-1"
+    assert fallback.thread_id is None
+
+
+def test_latest_prefers_fresher_memory_partial_over_older_disk_snapshot(tmp_path):
+    cache = ChatgptConversationCache(tmp_path)
+    older = [{"type": "message", "role": "user", "content": "turn 1"}]
+    partial = [{"type": "message", "role": "user", "content": "turn 2 interrupted"}]
+    cache.put(_SESSION, "resp_1", older, terminal=True, thread_id="thread-parent")
+    cache.put(_SESSION, "resp_2", partial, terminal=False, thread_id="thread-parent")
+    assert cache.latest(_SESSION, thread_id="thread-parent") == partial
+
+
+@pytest.mark.asyncio
+async def test_unscoped_http_invalidation_does_not_nuke_unrelated_ws_threads(tmp_path):
+    from unittest.mock import MagicMock
+    from codex_shim.server import ShimServer
+    from codex_shim.ws_passthrough import CHATGPT_WS_URL, WsPassthroughSession
+
+    settings = tmp_path / "settings.json"
+    settings.write_text("{}")
+    shim = ShimServer(settings)
+
+    root_lane = WsPassthroughSession(client_session=MagicMock(), client_ws=MagicMock())
+    root_lane.note_thread_id("thread-root")
+    root_lane.note_session_key("sess-root")
+    root_lane.note_chained_response(CHATGPT_WS_URL, "resp_root_1")
+
+    dot_lane = WsPassthroughSession(client_session=MagicMock(), client_ws=MagicMock())
+    dot_lane.note_thread_id("thread-dot")
+    dot_lane.note_session_key("sess-dot")
+    dot_lane.note_chained_response(CHATGPT_WS_URL, "resp_dot_1")
+
+    shim._register_ws_passthrough(root_lane)
+    shim._register_ws_passthrough(dot_lane)
+
+    # Unscoped HTTP request (e.g. Dot side-call without headers) must not wipe active chains.
+    await shim._invalidate_chatgpt_ws_native_chains(thread_id=None, session_key="_unscoped")
+    assert root_lane.last_upstream_chained_response_id(CHATGPT_WS_URL) == "resp_root_1"
+    assert dot_lane.last_upstream_chained_response_id(CHATGPT_WS_URL) == "resp_dot_1"
+
+    # Session-scoped invalidation only touches the matching session.
+    await shim._invalidate_chatgpt_ws_native_chains(thread_id=None, session_key="sess-dot")
+    assert root_lane.last_upstream_chained_response_id(CHATGPT_WS_URL) == "resp_root_1"
+    assert dot_lane.last_upstream_chained_response_id(CHATGPT_WS_URL) is None

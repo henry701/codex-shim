@@ -39,6 +39,16 @@ and this project does not yet follow semantic versioning (pre-1.0).
   - Recognized `response.cancelled` as a terminal event on WS and SSE relays,
     wired env retry policy into `chatgpt_edge`, and enriched `[chatgpt-proxy]`
     logs with query keys, sizes, content-types, elapsed ms, and error previews.
+  - Hardened concurrent multi-thread, subagent (`agent_message`), and Dot
+    traffic: stopped unscoped HTTP/title requests from broadcast-invalidating
+    unrelated active WS chains; reconnected fresh WebSockets when an idle
+    reused lane hits `Cannot write to closing transport` instead of degrading
+    to HTTP SSE (preserving `response.interrupt`); accepted underscore
+    `session_id`/`thread_id` headers and `prompt_cache_key` cache fallback;
+    raised per-session cache caps (1024 → 4096 disk, 256 → 1024 RAM) and
+    preferred fresher in-memory partials in `latest()`; ignored benign late
+    `response.interrupt`/`response.cancel` frames on closed lanes without
+    emitting synthetic 400 errors.
 
 - OpenCode Go usage-limit responses (`GoUsageLimitError`, `Retry-After`)
   were capped at 1 hour and retried forever, so Codex sat on "thinking"

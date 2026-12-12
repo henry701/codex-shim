@@ -227,6 +227,7 @@ class WsPassthroughSession:
     active_upstream_url: str | None = None
     last_chained_response_id_by_url: dict[str, str] = field(default_factory=dict)
     thread_ids: set[str] = field(default_factory=set)
+    session_keys: set[str] = field(default_factory=set)
     throttle: RequestThrottle = field(default_factory=RequestThrottle)
     # The relay itself does not read client_ws. A concurrent pump forwards every
     # client frame except response.create to the active upstream lane. A dropped
@@ -247,6 +248,15 @@ class WsPassthroughSession:
         if not thread_id:
             return False
         return thread_id in self.thread_ids
+
+    def note_session_key(self, session_key: str | None) -> None:
+        if session_key and session_key != "_unscoped":
+            self.session_keys.add(session_key)
+
+    def matches_session(self, session_key: str | None) -> bool:
+        if not session_key or session_key == "_unscoped":
+            return False
+        return session_key in self.session_keys
 
     def last_upstream_chained_response_id(self, upstream_url: str) -> str | None:
         return self.last_chained_response_id_by_url.get(upstream_url)

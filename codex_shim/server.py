@@ -335,17 +335,28 @@ class ShimServer:
     def _unregister_ws_passthrough(self, passthrough: WsPassthroughSession) -> None:
         self._active_ws_passthroughs.pop(id(passthrough), None)
 
-    async def _invalidate_chatgpt_ws_native_chains(self, *, thread_id: str | None = None) -> None:
+    async def _invalidate_chatgpt_ws_native_chains(
+        self,
+        *,
+        thread_id: str | None = None,
+        session_key: str | None = None,
+    ) -> None:
         """Clear native prev_id chain tracking for matching inbound WS sessions.
 
-        Important: do **not** close upstream sockets here. Parent HTTP turns and
-        spawned reviewer subagents run concurrently; a global close was killing
-        the reviewer's live upstream WS and leaving the parent stuck in
-        wait_agent/list_agents loops. Chain-id clearing is enough — the next WS
-        turn expands when ``previous_response_id`` no longer matches.
+        Important: do **not** close upstream sockets here, and do **not**
+        broadcast-invalidate unrelated threads when ``thread_id`` is absent
+        (e.g. Dot side-calls or unscoped HTTP requests). Parent HTTP turns,
+        spawned subagents, and Dots run concurrently; invalidating only the
+        matching thread (or matching non-unscoped session) prevents cross-thread
+        chain disruption.
         """
+        if thread_id is None and (not session_key or session_key == "_unscoped"):
+            return
         for passthrough in list(self._active_ws_passthroughs.values()):
-            if thread_id is not None and not passthrough.matches_thread(thread_id):
+            if thread_id is not None:
+                if not passthrough.matches_thread(thread_id):
+                    continue
+            elif not passthrough.matches_session(session_key):
                 continue
             passthrough.invalidate_native_chain(CHATGPT_WS_URL)
 
@@ -356,11 +367,13 @@ class ShimServer:
             self._chatgpt_compaction_locks[session_key] = lock
         return lock
 
-    def _session_key(self, request: web.Request) -> str:
-        return session_key_from_headers(request.headers)
+    def _session_key(self, request: web.Request, *, body: Mapping[str, Any] | None = None) -> str:
+        fallback = str(body.get("prompt_cache_key") or "").strip() if isinstance(body, Mapping) else None
+        return session_key_from_headers(request.headers, fallback_key=fallback or None)
 
-    def _cache_scope(self, request: web.Request) -> CacheScope:
-        return cache_scope_from_headers(request.headers)
+    def _cache_scope(self, request: web.Request, *, body: Mapping[str, Any] | None = None) -> CacheScope:
+        fallback = str(body.get("prompt_cache_key") or "").strip() if isinstance(body, Mapping) else None
+        return cache_scope_from_headers(request.headers, fallback_key=fallback or None)
 
     async def _compaction_acquire_chatgpt_lock(self, request: CompactionRequest) -> asyncio.Lock:
         return self._chatgpt_compaction_lock(request.session_key)
@@ -1516,6 +1529,14 @@ class ShimServer:
                             continue
                         if payload.get("type") != "response.create":
                             frame_type = payload.get("type")
+                            if frame_type in {"response.interrupt", "response.cancel"}:
+                                # Late interrupt/cancel racing with turn end or closed lane is benign;
+                                # injecting a synthetic 400 error frame would disrupt the client WS.
+                                print(
+                                    f"[ws] ignoring late frame type={frame_type!r} (no active upstream lane)",
+                                    flush=True,
+                                )
+                                continue
                             print(
                                 f"[ws] no upstream websocket for frame type={frame_type!r}",
                                 flush=True,
@@ -1739,8 +1760,8 @@ class ShimServer:
         payload: dict[str, Any],
         target: _WsPassthroughTarget,
     ) -> bool:
-        scope = self._cache_scope(request)
         raw_body = {k: v for k, v in payload.items() if k != "type"}
+        scope = self._cache_scope(request, body=raw_body)
         headers = chatgpt_passthrough_ws_upstream_headers(
             request.headers,
             access_token=target.access_token or "",
@@ -1748,7 +1769,8 @@ class ShimServer:
         )
         upstream_url = CHATGPT_WS_URL
         source = "chatgpt-passthrough-ws"
-        passthrough.note_thread_id(thread_id_from_headers(request.headers))
+        passthrough.note_thread_id(scope.thread_id)
+        passthrough.note_session_key(scope.session_key)
 
         try:
             _, connection_reused = await passthrough.connect_upstream(
@@ -1797,6 +1819,7 @@ class ShimServer:
                     return True
                 return not is_previous_response_id_upstream_event(event)
 
+            stale_reused_reconnect = False
             while True:
                 try:
                     await passthrough.send_response_create(forwarded, upstream_url=upstream_url)
@@ -1833,6 +1856,14 @@ class ShimServer:
                             )
                             return True
                         continue
+                    if connection_reused and attempt == 0:
+                        print(
+                            f"[ws-passthrough] reused upstream lane closed ({exc}); "
+                            f"reconnecting fresh WS url={upstream_url}",
+                            flush=True,
+                        )
+                        stale_reused_reconnect = True
+                        break
                     print(
                         f"[ws-passthrough] upstream relay failed; http-fallback url={upstream_url} err={exc}",
                         flush=True,
@@ -1845,6 +1876,29 @@ class ShimServer:
                         http_session=passthrough.client_session,
                     )
                     return True
+            if stale_reused_reconnect:
+                force_expand = True
+                connection_reused = False
+                await passthrough.close_upstream(upstream_url)
+                try:
+                    _, connection_reused = await passthrough.connect_upstream(
+                        upstream_url,
+                        headers,
+                    )
+                except WsPassthroughConnectError as exc:
+                    print(
+                        f"[ws-passthrough] reconnect after stale lane failed; http-fallback url={upstream_url} err={exc}",
+                        flush=True,
+                    )
+                    await self._handle_chatgpt_response_create_websocket_http(
+                        request,
+                        passthrough.client_ws,
+                        payload,
+                        target,
+                        http_session=passthrough.client_session,
+                    )
+                    return True
+                continue
             if (
                 terminal is not None
                 and is_previous_response_id_upstream_event(terminal)
@@ -1913,9 +1967,12 @@ class ShimServer:
         *,
         http_session: ClientSession,
     ) -> None:
-        scope = self._cache_scope(request)
-        await self._invalidate_chatgpt_ws_native_chains(thread_id=thread_id_from_headers(request.headers))
         raw_body = {k: v for k, v in payload.items() if k != "type"}
+        scope = self._cache_scope(request, body=raw_body)
+        await self._invalidate_chatgpt_ws_native_chains(
+            thread_id=scope.thread_id,
+            session_key=scope.session_key,
+        )
         forwarded = self._prepare_chatgpt_passthrough_body_http(
             raw_body,
             scope=scope,
@@ -2534,6 +2591,7 @@ class ShimServer:
                 response_model_override=requested or candidate.slug,
                 upstream_model=chatgpt_upstream_model(candidate.slug),
                 allow_byok_fallback=False,
+                invalidate_ws_chains=False,
             )
             if last.status < 400:
                 return last
@@ -2832,11 +2890,12 @@ class ShimServer:
         output_items: list[Any],
     ) -> list[Any]:
         """Full logical turn for cache storage (always expand; used after native WS too)."""
+        scope = self._cache_scope(request, body=raw_body)
         prepared = apply_responses_input_pipeline_to_body(
             raw_body,
             cache=self._chatgpt_conversation_cache,
-            session_key=self._session_key(request),
-            thread_id=self._cache_scope(request).thread_id,
+            session_key=scope.session_key,
+            thread_id=scope.thread_id,
             expand_enabled=True,
             context="turn",
             strip_previous_response_id=True,
@@ -2880,7 +2939,7 @@ class ShimServer:
                 flush=True,
             )
         self._store_chatgpt_passthrough_conversation(
-            self._cache_scope(request), response_id, items, terminal=collector.completed
+            self._cache_scope(request, body=raw_body), response_id, items, terminal=collector.completed
         )
 
     def _store_chatgpt_passthrough_conversation(
@@ -2945,6 +3004,7 @@ class ShimServer:
         *,
         allow_byok_fallback: bool = True,
         collect_stream: bool = False,
+        invalidate_ws_chains: bool = True,
     ) -> web.StreamResponse:
         """Forward a Responses request to chatgpt.com using the user's Codex auth.
 
@@ -2986,8 +3046,12 @@ class ShimServer:
                 if fallback is not None:
                     return fallback
             raise web.HTTPUnauthorized(text="auth.json has no access_token")
-        scope = self._cache_scope(request)
-        await self._invalidate_chatgpt_ws_native_chains(thread_id=thread_id_from_headers(request.headers))
+        scope = self._cache_scope(request, body=body)
+        if invalidate_ws_chains:
+            await self._invalidate_chatgpt_ws_native_chains(
+                thread_id=scope.thread_id,
+                session_key=scope.session_key,
+            )
         raw_body = body
         forwarded = self._prepare_chatgpt_passthrough_body_http(
             body,

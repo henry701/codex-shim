@@ -13,9 +13,9 @@ from typing import Any, Mapping
 
 _MAX_PATH_SEGMENT_LEN = 200
 _CACHE_VERSION = 1
-_MAX_CACHED_RESPONSES_PER_SESSION = 1024
+_MAX_CACHED_RESPONSES_PER_SESSION = 4096
 _DEFAULT_MAX_CACHE_BYTES = 512 * 1024 * 1024
-_DEFAULT_MAX_MEMORY_ENTRIES = 256
+_DEFAULT_MAX_MEMORY_ENTRIES = 1024
 _BYTE_SUFFIX_MULTIPLIERS = {"k": 1024, "m": 1024**2, "g": 1024**3}
 
 _UNSAFE_SEGMENT = re.compile(r"[^\w.\-]+")
@@ -27,12 +27,29 @@ _THREAD_HEAD = re.compile(r'^\{"version":\d+,"thread_id":("(?:[^"\\]|\\.)*")')
 _unscoped_warned = False
 
 
-def session_key_from_headers(headers: Mapping[str, str]) -> str:
-    global _unscoped_warned
-    for name in ("session-id", "thread-id"):
+def _header_ci(headers: Mapping[str, str], *names: str) -> str | None:
+    wanted = {name.lower() for name in names}
+    for name in names:
         raw = headers.get(name)
         if isinstance(raw, str) and raw.strip():
-            return sanitize_path_segment(raw.strip())
+            return raw.strip()
+    for key, value in headers.items():
+        if key.lower() in wanted and isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def session_key_from_headers(
+    headers: Mapping[str, str],
+    *,
+    fallback_key: str | None = None,
+) -> str:
+    global _unscoped_warned
+    raw = _header_ci(headers, "session-id", "session_id", "thread-id", "thread_id")
+    if raw:
+        return sanitize_path_segment(raw)
+    if isinstance(fallback_key, str) and fallback_key.strip():
+        return sanitize_path_segment(fallback_key.strip())
     if not _unscoped_warned:
         _unscoped_warned = True
         print(
@@ -45,18 +62,18 @@ def session_key_from_headers(headers: Mapping[str, str]) -> str:
 def thread_id_from_headers(headers: Mapping[str, str]) -> str | None:
     """Codex Desktop thread id for subagent isolation.
 
-    Prefer explicit ``thread-id``, then ``x-codex-turn-metadata.thread_id``,
-    then the thread portion of ``x-codex-window-id`` (``<thread>:<window>``).
+    Prefer explicit ``thread-id`` / ``thread_id``, then
+    ``x-codex-turn-metadata.thread_id``, then the thread portion of
+    ``x-codex-window-id`` (``<thread>:<window>``).
     Parent and spawned reviewer threads share ``session_id`` but have distinct
     ``thread_id`` values — callers that must not cross subagent boundaries
     should use this, not ``session_key_from_headers``.
     """
-    for name in ("thread-id", "Thread-Id"):
-        raw = headers.get(name)
-        if isinstance(raw, str) and raw.strip():
-            return raw.strip()
-    meta_raw = headers.get("x-codex-turn-metadata") or headers.get("X-Codex-Turn-Metadata")
-    if isinstance(meta_raw, str) and meta_raw.strip():
+    raw = _header_ci(headers, "thread-id", "thread_id")
+    if raw:
+        return raw
+    meta_raw = _header_ci(headers, "x-codex-turn-metadata")
+    if meta_raw:
         try:
             meta = json.loads(meta_raw)
         except json.JSONDecodeError:
@@ -65,9 +82,9 @@ def thread_id_from_headers(headers: Mapping[str, str]) -> str | None:
             thread_id = meta.get("thread_id")
             if isinstance(thread_id, str) and thread_id.strip():
                 return thread_id.strip()
-    window = headers.get("x-codex-window-id") or headers.get("X-Codex-Window-Id")
-    if isinstance(window, str) and window.strip():
-        return window.strip().split(":", 1)[0]
+    window = _header_ci(headers, "x-codex-window-id")
+    if window:
+        return window.split(":", 1)[0]
     return None
 
 
@@ -79,9 +96,13 @@ class CacheScope:
     thread_id: str | None
 
 
-def cache_scope_from_headers(headers: Mapping[str, str]) -> CacheScope:
+def cache_scope_from_headers(
+    headers: Mapping[str, str],
+    *,
+    fallback_key: str | None = None,
+) -> CacheScope:
     return CacheScope(
-        session_key=session_key_from_headers(headers),
+        session_key=session_key_from_headers(headers, fallback_key=fallback_key),
         thread_id=thread_id_from_headers(headers),
     )
 
@@ -215,24 +236,29 @@ class ChatgptConversationCache:
         With ``thread_id`` only snapshots stored by that Codex thread qualify.
         Parent and spawned subagent threads share the session key; an unscoped
         fallback hands one thread the other's conversation.
+
+        Check in-memory entries first (ordered by recency, including fresh
+        partial snapshots after ``response.interrupt``) before older disk-only
+        snapshots so a recent partial turn is never shadowed by a stale disk entry.
         """
         if not session_key:
             return None
         with self._lock:
             self._ensure_index_locked()
-            disk_keys = [key for key in reversed(self._disk) if key[0] == session_key]
-            memory_keys = [
-                key for key in reversed(self._memory) if key[0] == session_key and key not in self._disk
+            memory_keys = [key for key in reversed(self._memory) if key[0] == session_key]
+            seen = set(memory_keys)
+            disk_keys = [
+                key for key in reversed(self._disk) if key[0] == session_key and key not in seen
             ]
-        for key in disk_keys:
-            if thread_id is None or self._thread_of(key) == thread_id:
-                return self.get(*key)
         for key in memory_keys:
             if thread_id is None or self._thread_of(key) == thread_id:
                 with self._lock:
                     cached = self._memory.get(key)
                     if cached is not None:
                         return copy.deepcopy(cached)
+        for key in disk_keys:
+            if thread_id is None or self._thread_of(key) == thread_id:
+                return self.get(*key)
         return None
 
     def _thread_of(self, key: tuple[str, str]) -> str | None:
