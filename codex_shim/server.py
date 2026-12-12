@@ -132,6 +132,7 @@ from . import mcp_search
 from . import tool_translate
 from .header_passthrough import (
     apply_upstream_headers_to_response,
+    chatgpt_passthrough_generic_headers,
     chatgpt_passthrough_upstream_headers,
     chatgpt_passthrough_ws_upstream_headers,
     anthropic_upstream_headers,
@@ -229,18 +230,31 @@ def _chatgpt_conversations_dir() -> Path:
     return DEFAULT_CHATGPT_CONVERSATIONS_DIR
 
 
+def _has_chatgpt_responses_lite_header(headers: Mapping[str, str] | None) -> bool:
+    if not headers:
+        return False
+    for key, value in headers.items():
+        if key.lower() == "x-openai-internal-codex-responses-lite":
+            return str(value).strip().lower() not in {"", "0", "false", "no", "off"}
+    return False
+
+
 def _chatgpt_passthrough_upstream_headers(
     request: web.Request,
     *,
     access_token: str,
     account_id: str,
     accept: str,
+    default_beta: str | None = "responses=2026-02-06",
+    rewrite_ws_beta: bool = True,
 ) -> dict[str, str]:
     return chatgpt_passthrough_upstream_headers(
         request.headers,
         access_token=access_token,
         account_id=account_id,
         accept=accept,
+        default_beta=default_beta,
+        rewrite_ws_beta=rewrite_ws_beta,
     )
 
 
@@ -358,7 +372,10 @@ class ShimServer:
         upstream_model: str,
         requested_slug: str,
     ) -> web.StreamResponse | web.Response:
-        forwarded = _sanitize_chatgpt_compact_passthrough_body(compact_body)
+        forwarded = _sanitize_chatgpt_compact_passthrough_body(
+            compact_body,
+            lite_mode=_has_chatgpt_responses_lite_header(request.headers),
+        )
         forwarded["model"] = upstream_model
         auth_path = DEFAULT_CODEX_AUTH.expanduser()
         try:
@@ -873,6 +890,7 @@ class ShimServer:
         app.router.add_post("/_cursor_bridge/v1/invoke", self.cursor_bridge_invoke)
         app.router.add_post("/_cursor_bridge/v1/wait", self.cursor_bridge_wait)
         app.router.add_post("/_cursor_bridge/v1/poll", self.cursor_bridge_poll)
+        app.router.add_route("*", "/v1/{tail:.+}", self.proxy_chatgpt_codex_passthrough)
         return app
 
     async def _on_startup(self, _app: web.Application) -> None:
@@ -1227,6 +1245,8 @@ class ShimServer:
             access_token=access_token,
             account_id=account_id,
             accept="application/json",
+            default_beta=None,
+            rewrite_ws_beta=False,
         )
         logged = _redact_codex_tool_body(body)
         if surface == "chatgpt-search":
@@ -1242,6 +1262,7 @@ class ShimServer:
                 disconnect_fn=lambda: _request_disconnected(request),
             )
             upstream = posted.response
+            upstream_forward_headers = observe_upstream_response(surface, upstream)
             if posted.status >= 400 or upstream is None:
                 text = posted.error_text or ""
                 log_upstream_response(
@@ -1253,10 +1274,11 @@ class ShimServer:
                 )
                 if upstream is not None:
                     upstream.release()
-                return web.Response(
-                    status=posted.status or 502,
-                    text=text,
+                return _upstream_text_response(
+                    posted.status or 502,
+                    text,
                     content_type=posted.content_type or "application/json",
+                    upstream_headers=upstream_forward_headers,
                 )
             try:
                 raw = await upstream.read()
@@ -1266,8 +1288,141 @@ class ShimServer:
         try:
             payload = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
-            return web.Response(status=posted.status, body=raw, content_type="application/json")
-        return web.json_response(payload, status=posted.status)
+            response = web.Response(status=posted.status, body=raw, content_type="application/json")
+            apply_upstream_headers_to_response(response, upstream_forward_headers)
+            return response
+        response = web.json_response(payload, status=posted.status)
+        apply_upstream_headers_to_response(response, upstream_forward_headers)
+        return response
+
+    async def proxy_chatgpt_codex_passthrough(self, request: web.Request) -> web.StreamResponse:
+        """Transparent catch-all proxy from ``/v1/<tail>`` to ``chatgpt.com/backend-api/codex/<tail>``.
+
+        Ensures new ChatGPT Codex inference endpoints (``alpha/history/v2``,
+        ``alpha/notes/v2/*``, ``realtime/*``, ``files``, etc.) pass straight
+        through without needing per-endpoint shim handlers or payload rewrites.
+        """
+        tail = str(request.match_info.get("tail") or "").lstrip("/")
+        if not tail:
+            raise web.HTTPNotFound()
+        auth_path = DEFAULT_CODEX_AUTH.expanduser()
+        try:
+            auth = json.loads(auth_path.read_text())
+        except (FileNotFoundError, json.JSONDecodeError) as exc:
+            raise web.HTTPUnauthorized(text="~/.codex/auth.json not found") from exc
+        tokens = auth.get("tokens") or {}
+        access_token = tokens.get("access_token")
+        account_id = tokens.get("account_id") or ""
+        if not access_token:
+            raise web.HTTPUnauthorized(text="auth.json has no access_token")
+
+        query = f"?{request.query_string}" if request.query_string else ""
+        if request.headers.get("Upgrade", "").lower() == "websocket":
+            return await self._proxy_chatgpt_codex_ws(
+                request,
+                f"wss://chatgpt.com/backend-api/codex/{tail}{query}",
+                access_token=access_token,
+                account_id=account_id,
+            )
+
+        url = f"https://chatgpt.com/backend-api/codex/{tail}{query}"
+        headers = chatgpt_passthrough_generic_headers(
+            request.headers,
+            access_token=access_token,
+            account_id=account_id,
+        )
+        raw_body = await request.read()
+        content_type = (request.headers.get("Content-Type") or "").lower()
+        if raw_body and "json" in content_type:
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                parsed = None
+            if isinstance(parsed, dict):
+                model = str(parsed.get("model") or "")
+                if model and is_chatgpt_passthrough_slug(model):
+                    upstream_model = chatgpt_upstream_model(model)
+                    if upstream_model and upstream_model != model:
+                        parsed["model"] = upstream_model
+                        raw_body = json.dumps(parsed, separators=(",", ":")).encode("utf-8")
+
+        async with ClientSession(timeout=self.timeout) as session:
+            async with session.request(
+                request.method,
+                url,
+                data=raw_body if raw_body else None,
+                headers=headers,
+                allow_redirects=False,
+            ) as upstream:
+                upstream_headers = observe_upstream_response(f"chatgpt-proxy:{tail}", upstream)
+                print(f"[chatgpt-proxy] {request.method} /v1/{tail} -> {upstream.status}", flush=True)
+                upstream_ct = (upstream.headers.get("Content-Type") or "").lower()
+                if "text/event-stream" in upstream_ct:
+                    response = web.StreamResponse(status=upstream.status)
+                    apply_upstream_headers_to_response(response, upstream_headers)
+                    await response.prepare(request)
+                    async for chunk in upstream.content.iter_any():
+                        if not chunk:
+                            continue
+                        await response.write(chunk)
+                    await response.write_eof()
+                    return response
+                body = await upstream.read()
+                response = web.Response(status=upstream.status, body=body)
+                apply_upstream_headers_to_response(response, upstream_headers)
+                return response
+
+    async def _proxy_chatgpt_codex_ws(
+        self,
+        request: web.Request,
+        url: str,
+        *,
+        access_token: str,
+        account_id: str,
+    ) -> web.WebSocketResponse:
+        client_ws = web.WebSocketResponse(compress=True, heartbeat=30)
+        await client_ws.prepare(request)
+        headers = chatgpt_passthrough_ws_upstream_headers(
+            request.headers,
+            access_token=access_token,
+            account_id=account_id,
+            default_beta=None,
+        )
+        print(f"[chatgpt-proxy-ws] connecting {url}", flush=True)
+        try:
+            async with ClientSession(timeout=self.timeout) as session:
+                async with session.ws_connect(url, headers=headers, heartbeat=30) as upstream_ws:
+                    async def _client_to_upstream() -> None:
+                        async for msg in client_ws:
+                            if msg.type == WSMsgType.TEXT:
+                                await upstream_ws.send_str(msg.data)
+                            elif msg.type == WSMsgType.BINARY:
+                                await upstream_ws.send_bytes(msg.data)
+                            elif msg.type in {WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR}:
+                                break
+
+                    async def _upstream_to_client() -> None:
+                        async for msg in upstream_ws:
+                            if msg.type == WSMsgType.TEXT:
+                                await client_ws.send_str(msg.data)
+                            elif msg.type == WSMsgType.BINARY:
+                                await client_ws.send_bytes(msg.data)
+                            elif msg.type in {WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR}:
+                                break
+
+                    tasks = [
+                        asyncio.create_task(_client_to_upstream()),
+                        asyncio.create_task(_upstream_to_client()),
+                    ]
+                    _, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                    for task in pending:
+                        task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+        except Exception as exc:
+            print(f"[chatgpt-proxy-ws] failed url={url} err={exc}", flush=True)
+            if not client_ws.closed:
+                await client_ws.close(code=1011, message=str(exc)[:120].encode("utf-8", "ignore"))
+        return client_ws
 
     async def chat_completions(self, request: web.Request) -> web.StreamResponse:
         body = await request.json()
@@ -1585,9 +1740,11 @@ class ShimServer:
                 upstream_connection_reused=connection_reused,
                 last_upstream_chained_response_id=passthrough.last_upstream_chained_response_id(upstream_url),
                 force_expand=force_expand,
+                request_headers=request.headers,
             )
             forwarded["model"] = target.upstream_model
-            forwarded["stream"] = True
+            if "stream" in raw_body:
+                forwarded["stream"] = True
             _log_chatgpt_passthrough_trace(request, forwarded, headers, phase="pre-upstream-ws")
             collector = ChatgptPassthroughResponseCollector(forwarded)
 
@@ -1724,7 +1881,11 @@ class ShimServer:
         scope = self._cache_scope(request)
         await self._invalidate_chatgpt_ws_native_chains(thread_id=thread_id_from_headers(request.headers))
         raw_body = {k: v for k, v in payload.items() if k != "type"}
-        forwarded = self._prepare_chatgpt_passthrough_body_http(raw_body, scope=scope)
+        forwarded = self._prepare_chatgpt_passthrough_body_http(
+            raw_body,
+            scope=scope,
+            request_headers=request.headers,
+        )
         forwarded["model"] = target.upstream_model
         forwarded["stream"] = True
         headers = _chatgpt_passthrough_upstream_headers(
@@ -2562,8 +2723,14 @@ class ShimServer:
         *,
         scope: CacheScope,
         context: str = "turn",
+        request_headers: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
-        sanitized = _sanitize_chatgpt_passthrough_body(body, strip_previous_response_id=False)
+        sanitized = _sanitize_chatgpt_passthrough_body(
+            body,
+            strip_previous_response_id=False,
+            strip_generate=True,
+            lite_mode=_has_chatgpt_responses_lite_header(request_headers),
+        )
         return apply_responses_input_pipeline_to_body(
             sanitized,
             cache=self._chatgpt_conversation_cache,
@@ -2583,6 +2750,7 @@ class ShimServer:
         last_upstream_chained_response_id: str | None = None,
         force_expand: bool = False,
         context: str = "turn",
+        request_headers: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         expand = force_expand or should_expand_continuation(
             surface=ContinuationSurface.WS,
@@ -2600,7 +2768,16 @@ class ShimServer:
             print(f"[chatgpt-ws] expanding continuation reason={reason}", flush=True)
         elif body.get("previous_response_id"):
             print("[chatgpt-ws] native passthrough (reused upstream connection)", flush=True)
-        sanitized = _sanitize_chatgpt_passthrough_body(body, strip_previous_response_id=False)
+        sanitized = _sanitize_chatgpt_passthrough_body(
+            body,
+            strip_previous_response_id=False,
+            strip_generate=False,
+            lite_mode=_has_chatgpt_responses_lite_header(request_headers),
+        )
+        if not expand and body.get("previous_response_id"):
+            # Native WS delta on a reused upstream lane: forward client input
+            # verbatim without running id/orphan rewrites.
+            return sanitized
         orphan_synthesis = expand or not body.get("previous_response_id")
         return apply_responses_input_pipeline_to_body(
             sanitized,
@@ -2628,6 +2805,7 @@ class ShimServer:
             expand_enabled=True,
             context="turn",
             strip_previous_response_id=True,
+            log_warnings=False,
         )
         input_items = responses_input_items(prepared.get("input"))
         # The compaction_trigger is a consumed request marker, not conversation
@@ -2776,7 +2954,11 @@ class ShimServer:
         scope = self._cache_scope(request)
         await self._invalidate_chatgpt_ws_native_chains(thread_id=thread_id_from_headers(request.headers))
         raw_body = body
-        forwarded = self._prepare_chatgpt_passthrough_body_http(body, scope=scope)
+        forwarded = self._prepare_chatgpt_passthrough_body_http(
+            body,
+            scope=scope,
+            request_headers=request.headers,
+        )
         if collect_stream:
             forwarded["stream"] = True
         forwarded["model"] = upstream_model or CHATGPT_MODEL_SLUG
@@ -3098,7 +3280,10 @@ class ShimServer:
             if fallback is not None:
                 return fallback
             raise web.HTTPUnauthorized(text="auth.json has no access_token")
-        forwarded = _sanitize_chatgpt_compact_passthrough_body(body)
+        forwarded = _sanitize_chatgpt_compact_passthrough_body(
+            body,
+            lite_mode=_has_chatgpt_responses_lite_header(request.headers),
+        )
         original_model = str(forwarded.get("model") or "")
         return await self._post_chatgpt_native_compact(
             request,
@@ -4877,22 +5062,41 @@ class ChatgptPassthroughResponseCollector:
         return copy.deepcopy(self._output)
 
 
-def _sanitize_chatgpt_passthrough_body(body: dict[str, Any], *, strip_previous_response_id: bool = False) -> dict[str, Any]:
+def _sanitize_chatgpt_passthrough_body(
+    body: dict[str, Any],
+    *,
+    strip_previous_response_id: bool = False,
+    strip_generate: bool = True,
+    lite_mode: bool = False,
+) -> dict[str, Any]:
     sanitized = _sanitize_chatgpt_passthrough_value(body)
     if not isinstance(sanitized, dict):
         return {}
     if strip_previous_response_id:
         sanitized.pop("previous_response_id", None)
-    return _finalize_chatgpt_passthrough_body(sanitized)
+    return _finalize_chatgpt_passthrough_body(
+        sanitized,
+        strip_generate=strip_generate,
+        lite_mode=lite_mode,
+    )
 
 
-def _finalize_chatgpt_passthrough_body(body: dict[str, Any]) -> dict[str, Any]:
-    # Force store=false (ChatGPT Codex). Forward service_tier and token caps;
-    # only rewrite fields that have 400'd.
+def _finalize_chatgpt_passthrough_body(
+    body: dict[str, Any],
+    *,
+    strip_generate: bool = True,
+    lite_mode: bool = False,
+) -> dict[str, Any]:
+    # Force store=false (ChatGPT Codex). Keep passthrough payloads as untouched
+    # as possible: only strip HTTP-unsupported `generate` on HTTP (never on WS
+    # prewarm frames), and only fill missing Lite defaults when Lite is active.
     forwarded = dict(body)
     forwarded["store"] = False
-    forwarded.pop("generate", None)
-    return _apply_chatgpt_lite_constraints(forwarded)
+    if strip_generate:
+        forwarded.pop("generate", None)
+    if lite_mode:
+        return _apply_chatgpt_lite_constraints(forwarded)
+    return forwarded
 
 
 # /codex/responses/compact 400s on store and stream.
@@ -4902,40 +5106,54 @@ _CHATGPT_COMPACT_UNSUPPORTED_REQUEST_KEYS = (
 )
 
 
-def _finalize_chatgpt_compact_passthrough_body(body: dict[str, Any]) -> dict[str, Any]:
+def _finalize_chatgpt_compact_passthrough_body(
+    body: dict[str, Any],
+    *,
+    lite_mode: bool = False,
+) -> dict[str, Any]:
     forwarded = dict(body)
     for key in _CHATGPT_COMPACT_UNSUPPORTED_REQUEST_KEYS:
         forwarded.pop(key, None)
-    return _apply_chatgpt_lite_constraints(forwarded)
+    if lite_mode:
+        return _apply_chatgpt_lite_constraints(forwarded)
+    return forwarded
 
 
 CHATGPT_LITE_REASONING_CONTEXT = "all_turns"
 
 
 def _apply_chatgpt_lite_constraints(body: dict[str, Any]) -> dict[str, Any]:
-    """Codex Desktop sends ``X-OpenAI-Internal-Codex-Responses-Lite``.
+    """Fill missing Lite defaults when ``X-OpenAI-Internal-Codex-Responses-Lite`` is set.
 
-    Lite ``/codex/responses`` requires ``reasoning.context=all_turns`` and an
-    explicit ``parallel_tool_calls=false`` (omitting the field still 400s).
-    Forward ``effort``/``summary`` unchanged; Desktop/catalog own those values.
+    Lite ``/codex/responses`` currently 400s when ``reasoning.context`` or
+    ``parallel_tool_calls`` are omitted (e.g. shim-synthesized compaction
+    fallbacks). Never overwrite values explicitly supplied by the client so new
+    Lite capabilities (parallel tool calls, ``current_turn``, etc.) pass
+    through untouched.
     """
     forwarded = dict(body)
     reasoning = forwarded.get("reasoning")
     if isinstance(reasoning, dict):
-        updated = dict(reasoning)
-        updated["context"] = CHATGPT_LITE_REASONING_CONTEXT
-        forwarded["reasoning"] = updated
+        if "context" not in reasoning:
+            updated = dict(reasoning)
+            updated["context"] = CHATGPT_LITE_REASONING_CONTEXT
+            forwarded["reasoning"] = updated
     else:
         forwarded["reasoning"] = {"context": CHATGPT_LITE_REASONING_CONTEXT}
-    forwarded["parallel_tool_calls"] = False
+    if "parallel_tool_calls" not in forwarded:
+        forwarded["parallel_tool_calls"] = False
     return forwarded
 
 
-def _sanitize_chatgpt_compact_passthrough_body(body: dict[str, Any]) -> dict[str, Any]:
+def _sanitize_chatgpt_compact_passthrough_body(
+    body: dict[str, Any],
+    *,
+    lite_mode: bool = False,
+) -> dict[str, Any]:
     sanitized = _sanitize_chatgpt_passthrough_value(body)
     if not isinstance(sanitized, dict):
         return {}
-    return _finalize_chatgpt_compact_passthrough_body(sanitized)
+    return _finalize_chatgpt_compact_passthrough_body(sanitized, lite_mode=lite_mode)
 
 
 def _sanitize_chatgpt_passthrough_value(value: Any) -> Any:
@@ -4959,6 +5177,15 @@ def _sanitize_chatgpt_passthrough_value(value: Any) -> Any:
             if sanitized is not _DROP_ITEM:
                 output[key] = sanitized
         if output.get("type") == "function_call":
+            item_id = output.get("id")
+            call_id = output.get("call_id")
+            if (
+                isinstance(item_id, str)
+                and item_id.startswith("fc_")
+                and isinstance(call_id, str)
+                and call_id.startswith("call_")
+            ):
+                return output
             return tool_translate.apply_function_call_ids(output)
         if output.get("type") == "function_call_output":
             return tool_translate.strip_function_call_output_item_id(output)

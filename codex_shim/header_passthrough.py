@@ -424,20 +424,75 @@ def _upgrade_stale_chatgpt_client_identity(headers: dict[str, str]) -> None:
     headers["originator"] = "codex_cli_rs"
 
 
+def _header_value(headers: Mapping[str, str], name: str) -> str | None:
+    lowered = name.lower()
+    for key, value in headers.items():
+        if key.lower() == lowered:
+            return value
+    return None
+
+
+def _http_openai_beta_override(request_headers: Mapping[str, str]) -> str | None:
+    """Only rewrite the websocket beta token when an HTTP turn inherited it.
+
+    Preserve every other ``OpenAI-Beta`` header (newer dates, additional
+    comma-separated beta flags) verbatim so new ChatGPT inference features
+    reach upstream unchanged.
+    """
+    raw = _header_value(request_headers, "OpenAI-Beta")
+    if not raw or "responses_websockets=" not in raw:
+        return None
+    return raw.replace("responses_websockets=", "responses=")
+
+
 def chatgpt_passthrough_upstream_headers(
     request_headers: Mapping[str, str],
     *,
     access_token: str,
     account_id: str,
     accept: str,
+    default_beta: str | None = "responses=2026-02-06",
+    rewrite_ws_beta: bool = True,
 ) -> dict[str, str]:
     setdefaults: dict[str, str] = {}
     if not _header_present(request_headers, "Accept-Encoding"):
         setdefaults["Accept-Encoding"] = CHATGPT_ACCEPT_ENCODING
     if account_id and not _header_present(request_headers, "chatgpt-account-id"):
         setdefaults["chatgpt-account-id"] = account_id
-    if not _header_present(request_headers, "OpenAI-Beta"):
-        setdefaults["OpenAI-Beta"] = "responses=2026-02-06"
+    if default_beta and not _header_present(request_headers, "OpenAI-Beta"):
+        setdefaults["OpenAI-Beta"] = default_beta
+    if not _header_present(request_headers, "originator"):
+        setdefaults["originator"] = "codex_cli_rs"
+    overrides: dict[str, str | None] = {
+        "Authorization": f"Bearer {access_token}",
+        "Content-Type": "application/json",
+        "Accept": accept,
+    }
+    if rewrite_ws_beta:
+        rewritten_beta = _http_openai_beta_override(request_headers)
+        if rewritten_beta is not None:
+            overrides["OpenAI-Beta"] = rewritten_beta
+    merged = client_headers_for_upstream(
+        request_headers,
+        setdefaults=setdefaults,
+        overrides=overrides,
+    )
+    _upgrade_stale_chatgpt_client_identity(merged)
+    return merged
+
+
+def chatgpt_passthrough_generic_headers(
+    request_headers: Mapping[str, str],
+    *,
+    access_token: str,
+    account_id: str,
+) -> dict[str, str]:
+    """Minimal header passthrough for arbitrary ``/v1/*`` ChatGPT Codex endpoints."""
+    setdefaults: dict[str, str] = {}
+    if not _header_present(request_headers, "Accept-Encoding"):
+        setdefaults["Accept-Encoding"] = CHATGPT_ACCEPT_ENCODING
+    if account_id and not _header_present(request_headers, "chatgpt-account-id"):
+        setdefaults["chatgpt-account-id"] = account_id
     if not _header_present(request_headers, "originator"):
         setdefaults["originator"] = "codex_cli_rs"
     merged = client_headers_for_upstream(
@@ -445,10 +500,6 @@ def chatgpt_passthrough_upstream_headers(
         setdefaults=setdefaults,
         overrides={
             "Authorization": f"Bearer {access_token}",
-            "Content-Type": "application/json",
-            "Accept": accept,
-            # Codex may send the websocket beta header on HTTP compaction turns.
-            "OpenAI-Beta": "responses=2026-02-06",
         },
     )
     _upgrade_stale_chatgpt_client_identity(merged)
@@ -460,12 +511,13 @@ def chatgpt_passthrough_ws_upstream_headers(
     *,
     access_token: str,
     account_id: str,
+    default_beta: str | None = "responses_websockets=2026-02-06",
 ) -> dict[str, str]:
     setdefaults: dict[str, str] = {}
     if account_id and not _header_present(request_headers, "chatgpt-account-id"):
         setdefaults["chatgpt-account-id"] = account_id
-    if not _header_present(request_headers, "OpenAI-Beta"):
-        setdefaults["OpenAI-Beta"] = "responses_websockets=2026-02-06"
+    if default_beta and not _header_present(request_headers, "OpenAI-Beta"):
+        setdefaults["OpenAI-Beta"] = default_beta
     if not _header_present(request_headers, "originator"):
         setdefaults["originator"] = "codex_cli_rs"
     merged = client_headers_for_upstream(

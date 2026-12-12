@@ -209,9 +209,19 @@ def test_sanitize_chatgpt_passthrough_body_forwards_effort_verbatim():
             "reasoning": {"effort": "max", "summary": "auto"},
         }
     )
-    assert sanitized["reasoning"]["effort"] == "max"
-    assert sanitized["reasoning"]["summary"] == "auto"
-    assert sanitized["reasoning"]["context"] == "all_turns"
+    assert sanitized["reasoning"] == {"effort": "max", "summary": "auto"}
+    assert "parallel_tool_calls" not in sanitized
+
+    lite = _sanitize_chatgpt_passthrough_body(
+        {
+            "model": "codex-gpt-5-6-luna",
+            "input": [{"type": "message", "role": "user", "content": "hi"}],
+            "reasoning": {"effort": "max", "summary": "auto"},
+        },
+        lite_mode=True,
+    )
+    assert lite["reasoning"] == {"effort": "max", "summary": "auto", "context": "all_turns"}
+    assert lite["parallel_tool_calls"] is False
 
 
 @pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "max", "ultra", "maximum"])
@@ -324,25 +334,62 @@ def test_finalize_chatgpt_passthrough_body_forwards_fast_tier_and_token_caps():
     assert sanitized["max_tokens"] == 2048
     assert sanitized["service_tier"] == "priority"
     assert sanitized["store"] is False
-    assert sanitized["parallel_tool_calls"] is False
-    assert sanitized["reasoning"] == {"context": "all_turns"}
+    assert "parallel_tool_calls" not in sanitized
+    assert "reasoning" not in sanitized
 
 
-def test_finalize_chatgpt_passthrough_body_forces_lite_reasoning_context():
+def test_finalize_chatgpt_passthrough_body_fills_missing_lite_defaults_without_clobbering():
     from codex_shim.server import _finalize_chatgpt_passthrough_body
 
-    sanitized = _finalize_chatgpt_passthrough_body(
+    # Explicit client values pass through verbatim even under Lite mode.
+    explicit = _finalize_chatgpt_passthrough_body(
         {
-            "model": "gpt-5.6-luna",
+            "model": "gpt-6.3-astra",
             "parallel_tool_calls": True,
-            "reasoning": {"effort": "high", "summary": "auto", "context": "last_turn"},
+            "reasoning": {"effort": "xhigh", "summary": "auto", "context": "current_turn"},
+        },
+        lite_mode=True,
+    )
+    assert explicit["reasoning"] == {"effort": "xhigh", "summary": "auto", "context": "current_turn"}
+    assert explicit["parallel_tool_calls"] is True
+
+    # Missing fields (e.g. shim-synthesized compaction fallback) get Lite defaults.
+    omitted = _finalize_chatgpt_passthrough_body(
+        {"model": "gpt-6.3-astra", "reasoning": {"effort": "high"}},
+        lite_mode=True,
+    )
+    assert omitted["reasoning"] == {"effort": "high", "context": "all_turns"}
+    assert omitted["parallel_tool_calls"] is False
+
+
+def test_finalize_chatgpt_passthrough_body_preserves_ws_prewarm_generate_flag():
+    from codex_shim.server import _finalize_chatgpt_passthrough_body
+
+    ws_prewarm = _finalize_chatgpt_passthrough_body(
+        {"model": "gpt-6.3-astra", "generate": False, "input": [], "store": True},
+        strip_generate=False,
+    )
+    assert ws_prewarm["generate"] is False
+    assert ws_prewarm["store"] is False
+
+
+def test_sanitize_chatgpt_passthrough_preserves_native_openai_function_call_ids():
+    sanitized = _sanitize_chatgpt_passthrough_body(
+        {
+            "model": "gpt-6.3-astra",
+            "input": [
+                {
+                    "type": "function_call",
+                    "id": "fc_0123456789abcdef",
+                    "call_id": "call_fedcba9876543210",
+                    "name": "exec_command",
+                    "arguments": "{}",
+                }
+            ],
         }
     )
-
-    assert sanitized["reasoning"]["effort"] == "high"
-    assert sanitized["reasoning"]["summary"] == "auto"
-    assert sanitized["reasoning"]["context"] == "all_turns"
-    assert sanitized["parallel_tool_calls"] is False
+    assert sanitized["input"][0]["id"] == "fc_0123456789abcdef"
+    assert sanitized["input"][0]["call_id"] == "call_fedcba9876543210"
 
 
 def test_ws_http_relay_and_classifier_post_through_retry_helper():
@@ -390,12 +437,19 @@ def test_finalize_chatgpt_compact_passthrough_body_omits_store_and_stream():
     )
 
     assert sanitized["instructions"] == "Compact."
-    assert sanitized["parallel_tool_calls"] is False
+    assert "parallel_tool_calls" not in sanitized
     assert sanitized["max_output_tokens"] == 4096
     assert sanitized["max_tokens"] == 2048
     assert sanitized["service_tier"] == "priority"
     assert "store" not in sanitized
     assert "stream" not in sanitized
+
+    lite = _finalize_chatgpt_compact_passthrough_body(
+        {"model": "gpt-6.3-astra", "store": False, "stream": False, "instructions": "Compact."},
+        lite_mode=True,
+    )
+    assert lite["parallel_tool_calls"] is False
+    assert lite["reasoning"] == {"context": "all_turns"}
 
 
 def test_rewrite_response_model_only_rewrites_chatgpt_metadata():
@@ -1054,9 +1108,8 @@ async def test_chatgpt_passthrough_http_forwards_reasoning_effort_verbatim(
 
     assert resp.status == 200
     assert captured["url"] == "https://chatgpt.com/backend-api/codex/responses"
-    assert captured["body"]["reasoning"]["effort"] == "max"
-    assert captured["body"]["reasoning"]["summary"] == "auto"
-    assert captured["body"]["reasoning"]["context"] == "all_turns"
+    assert captured["body"]["reasoning"] == {"effort": "max", "summary": "auto"}
+    assert "parallel_tool_calls" not in captured["body"]
 
     await shim_client.close()
 
@@ -4611,9 +4664,8 @@ async def test_chatgpt_http_compaction_v2_proxies_to_codex_responses(monkeypatch
         assert captured["url"] == "https://chatgpt.com/backend-api/codex/responses"
         assert not str(captured["url"]).endswith("/compact")
         assert captured["body"]["input"][-1]["type"] == "compaction_trigger"
-        assert captured["body"]["reasoning"]["context"] == "all_turns"
-        assert captured["body"]["reasoning"]["effort"] == "high"
-        assert captured["body"]["parallel_tool_calls"] is False
+        assert captured["body"]["reasoning"] == {"effort": "high", "context": "last_turn"}
+        assert captured["body"]["parallel_tool_calls"] is True
         assert captured["body"]["store"] is False
         assert captured["body"]["service_tier"] == "priority"
         assert captured["body"]["max_output_tokens"] == 4096
@@ -6716,3 +6768,131 @@ def test_dump_debug_request_writes_small_bodies_and_swallows_errors(monkeypatch,
     blocker.write_text("i am a file")
     monkeypatch.setattr(server_module, "DEBUG_DIR", blocker / "sub")
     server_module._dump_debug_request("oops-slug", "http://upstream/v1/chat", body)
+
+
+@pytest.mark.asyncio
+async def test_catchall_chatgpt_codex_passthrough_proxies_new_alpha_endpoints(
+    monkeypatch, tmp_path, auth_present
+):
+    _seed_chatgpt_models_cache(monkeypatch, tmp_path, "gpt-6.3-astra")
+    captured: list[dict[str, Any]] = []
+
+    class FakeUpstreamResp:
+        def __init__(self, status: int, body: bytes, headers: dict[str, str]):
+            self.status = status
+            self._body = body
+            self.headers = headers
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def read(self) -> bytes:
+            return self._body
+
+    orig_request = ClientSession.request
+
+    def fake_request(self, method, url, *args, **kwargs):
+        if not str(url).startswith("https://chatgpt.com/"):
+            return orig_request(self, method, url, *args, **kwargs)
+        captured.append(
+            {
+                "method": method,
+                "url": str(url),
+                "data": kwargs.get("data"),
+                "headers": dict(kwargs.get("headers") or {}),
+            }
+        )
+        return FakeUpstreamResp(
+            200,
+            b'{"ok":true}',
+            {"Content-Type": "application/json", "x-request-id": "req_alpha_1"},
+        )
+
+    monkeypatch.setattr("codex_shim.server.ClientSession.request", fake_request)
+    settings = tmp_path / "settings.json"
+    settings.write_text("{}")
+    shim_client = TestClient(TestServer(ShimServer(settings).app()))
+    await shim_client.start_server()
+    try:
+        resp1 = await shim_client.post(
+            "/v1/alpha/history/v2",
+            json={"model": "codex-gpt-6-3-astra", "thread_id": "thr_1"},
+            headers={
+                "x-openai-tool-output-truncation-policy": "v2",
+                "x-openai-encrypted-tool-arguments": "1",
+            },
+        )
+        assert resp1.status == 200
+        assert resp1.headers["x-request-id"] == "req_alpha_1"
+        assert await resp1.json() == {"ok": True}
+
+        resp2 = await shim_client.get(
+            "/v1/alpha/notes/v2/thread_hint?thread_id=thr_1",
+            headers={"x-codex-turn-state": "tok_123"},
+        )
+        assert resp2.status == 200
+        assert await resp2.json() == {"ok": True}
+    finally:
+        await shim_client.close()
+
+    assert captured[0]["method"] == "POST"
+    assert captured[0]["url"] == "https://chatgpt.com/backend-api/codex/alpha/history/v2"
+    assert json.loads(captured[0]["data"].decode()) == {"model": "gpt-6.3-astra", "thread_id": "thr_1"}
+    assert captured[0]["headers"]["Authorization"] == "Bearer stub"
+    assert captured[0]["headers"]["x-openai-tool-output-truncation-policy"] == "v2"
+    assert captured[0]["headers"]["x-openai-encrypted-tool-arguments"] == "1"
+    assert "OpenAI-Beta" not in captured[0]["headers"]
+
+    assert captured[1]["method"] == "GET"
+    assert captured[1]["url"] == "https://chatgpt.com/backend-api/codex/alpha/notes/v2/thread_hint?thread_id=thr_1"
+    assert captured[1]["data"] is None
+    assert captured[1]["headers"]["x-codex-turn-state"] == "tok_123"
+
+
+def test_prepare_chatgpt_ws_preserves_prewarm_and_native_delta(tmp_path):
+    from codex_shim.chatgpt_conversation_cache import CacheScope
+
+    settings = tmp_path / "settings.json"
+    settings.write_text("{}")
+    shim = ShimServer(settings)
+    scope = CacheScope(session_key="sess-1", thread_id="thr-1")
+
+    prewarm = shim._prepare_chatgpt_passthrough_body_ws(
+        {
+            "model": "codex-gpt-6-3-astra",
+            "generate": False,
+            "input": [],
+            "parallel_tool_calls": False,
+            "reasoning": {"effort": "xhigh", "context": "all_turns"},
+        },
+        scope=scope,
+        upstream_connection_reused=False,
+        request_headers={"x-openai-internal-codex-responses-lite": "1"},
+    )
+    assert prewarm["generate"] is False
+    assert "stream" not in prewarm
+
+    delta_item = {
+        "type": "custom_tool_call_output",
+        "id": "ctco_0123456789abcdef0123456789abcdef",
+        "call_id": "call_123",
+        "output": "ok",
+    }
+    delta = shim._prepare_chatgpt_passthrough_body_ws(
+        {
+            "model": "codex-gpt-6-3-astra",
+            "previous_response_id": "resp_prewarm",
+            "input": [delta_item],
+        },
+        scope=scope,
+        upstream_connection_reused=True,
+        last_upstream_chained_response_id="resp_prewarm",
+        request_headers={},
+    )
+    assert delta["previous_response_id"] == "resp_prewarm"
+    assert delta["input"] == [delta_item]
+    assert "parallel_tool_calls" not in delta
+    assert "reasoning" not in delta

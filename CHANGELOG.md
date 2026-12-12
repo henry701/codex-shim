@@ -9,6 +9,28 @@ and this project does not yet follow semantic versioning (pre-1.0).
 
 ### Fixed
 
+- ChatGPT passthrough (Astra 6.3 / 6.2) is now maximally transparent so new
+  upstream inference features and endpoints pass through without shim
+  interference:
+  - Preserved WebSocket prewarm frames (`generate: false`) instead of stripping
+    `generate` on WS (HTTP still strips it, since HTTP `/codex/responses` 400s
+    on it) and stopped injecting `stream: true` when the client omitted it.
+  - Stopped unconditionally overwriting `parallel_tool_calls` and
+    `reasoning.context`; Lite defaults are only filled when the client sent
+    `X-OpenAI-Internal-Codex-Responses-Lite` and omitted those fields.
+  - Preserved newer/extra `OpenAI-Beta` header tokens on HTTP passthrough
+    (only rewriting `responses_websockets=` to `responses=`) and stopped
+    injecting `OpenAI-Beta` onto non-`/responses` endpoints.
+  - Added a transparent catch-all proxy on `/v1/{tail:.+}` (HTTP + WebSocket)
+    to `chatgpt.com/backend-api/codex/{tail}` so new endpoints such as
+    `alpha/history/v2`, `alpha/notes/v2/*`, and `realtime/*` never 404.
+  - Skipped input-pipeline rewriting on native WS deltas over reused upstream
+    lanes and preserved native OpenAI `fc_*` / `call_*` function call IDs.
+  - Fixed `catalog_context` so it never crushes extended `max_context_window`
+    (e.g. Astra's 872k vs 272k), never inflates upstream `truncation_policy`
+    limits (10k → 64k), never overwrites explicit upstream
+    `auto_compact_token_limit: null`, and honors `apply_to_tiers: []`.
+
 - OpenCode Go usage-limit responses (`GoUsageLimitError`, `Retry-After`)
   were capped at 1 hour and retried forever, so Codex sat on "thinking"
   across a multi-day reset. The shim now writes a `[codex-shim]` reasoning

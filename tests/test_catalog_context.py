@@ -229,3 +229,44 @@ def test_write_catalog_applies_chatgpt_modifier_not_byok(tmp_path, monkeypatch):
     assert by_slug["codex-gpt-5-6-terra"]["max_context_window"] == 334800
     assert by_slug["codex-gpt-5-6-terra"]["auto_compact_token_limit"] == 267840
     assert by_slug["local-llama"]["context_window"] == 131072
+
+
+def test_catalog_context_preserves_astra_extended_max_context_truncation_and_null_compact():
+    settings = load_catalog_context_settings({"catalog_context": {"modifier": 0.9, "apply_to_tiers": ["chatgpt"]}})
+    assert settings is not None
+    astra = {
+        "slug": "codex-gpt-6-3-astra",
+        "context_window": 272000,
+        "max_context_window": 872000,
+        "auto_compact_token_limit": None,
+        "truncation_policy": {"mode": "tokens", "limit": 10000},
+    }
+    updated = apply_catalog_context_to_entry(astra, tier=CATALOG_TIER_CHATGPT, settings=settings)
+    assert updated["context_window"] == 244800
+    assert updated["max_context_window"] == 784800
+    assert updated["auto_compact_token_limit"] is None
+    assert updated["truncation_policy"] == {"mode": "tokens", "limit": 10000}
+
+
+def test_catalog_context_empty_apply_to_tiers_disables_global_modifier():
+    settings = load_catalog_context_settings(
+        {
+            "catalog_context": {
+                "modifier": 0.9,
+                "apply_to_tiers": [],
+                "overrides": {"local-llama": {"context_window": 208896}},
+            }
+        }
+    )
+    assert settings is not None
+    assert settings.apply_to_tiers == frozenset()
+    astra = {
+        "slug": "codex-gpt-6-3-astra",
+        "context_window": 272000,
+        "max_context_window": 872000,
+        "auto_compact_token_limit": None,
+        "truncation_policy": {"mode": "tokens", "limit": 10000},
+    }
+    assert apply_catalog_context_to_entry(astra, tier=CATALOG_TIER_CHATGPT, settings=settings) == astra
+    local = {"slug": "local-llama", "context_window": 131072, "max_context_window": 131072}
+    assert apply_catalog_context_to_entry(local, tier=CATALOG_TIER_BYOK, settings=settings)["context_window"] == 208896

@@ -434,6 +434,7 @@ def apply_responses_input_pipeline_to_body(
     orphan_synthesis: bool = True,
     name_resolver: Callable[[str], str | None] | None = None,
     thread_id: str | None = None,
+    log_warnings: bool = True,
 ) -> dict[str, Any]:
     prepared = dict(body)
     raw_input = prepared.get("input")
@@ -449,7 +450,8 @@ def apply_responses_input_pipeline_to_body(
             name_resolver=name_resolver,
             thread_id=thread_id,
         )
-        _log_pipeline_warnings(warnings)
+        if log_warnings:
+            _log_pipeline_warnings(warnings)
         prepared["input"] = repaired
     if strip_previous_response_id:
         prepared.pop("previous_response_id", None)

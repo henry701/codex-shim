@@ -127,18 +127,20 @@ def apply_catalog_context_to_entry(
     if context is None:
         return entry
 
+    applied_modifier: float | None = None
     if override is not None:
         if override.context_window is not None:
             context = override.context_window
         elif override.max_context_window is not None:
             context = override.max_context_window
     elif settings.modifier is not None and tier in settings.apply_to_tiers:
+        applied_modifier = settings.modifier
         context = max(1, int(math.floor(context * settings.modifier)))
     else:
         # No slug override and modifier does not apply to this tier.
         return entry
 
-    return _write_context_fields(entry, context, override)
+    return _write_context_fields(entry, context, override, modifier=applied_modifier)
 
 
 def known_catalog_tiers() -> frozenset[str]:
@@ -167,31 +169,57 @@ def _write_context_fields(
     entry: dict[str, Any],
     context: int,
     override: CatalogContextOverride | None,
+    *,
+    modifier: float | None = None,
 ) -> dict[str, Any]:
     updated = dict(entry)
+    orig_context = _positive_int(entry.get("context_window"))
+    orig_max = _positive_int(entry.get("max_context_window"))
     updated["context_window"] = context
-    updated["max_context_window"] = (
-        override.max_context_window if override and override.max_context_window is not None else context
-    )
-
-    compact = override.auto_compact_token_limit if override and override.auto_compact_token_limit is not None else max(
-        8_000, int(context * 0.8)
-    )
-    trunc = override.truncation_limit if override and override.truncation_limit is not None else min(
-        64_000, max(8_000, int(context * 0.32))
-    )
-    updated["auto_compact_token_limit"] = compact
-    policy = updated.get("truncation_policy")
-    if isinstance(policy, dict):
-        updated["truncation_policy"] = {**policy, "mode": policy.get("mode") or "tokens", "limit": trunc}
+    if override and override.max_context_window is not None:
+        updated["max_context_window"] = override.max_context_window
+    elif orig_max is not None and orig_context is not None and orig_max > orig_context:
+        # Preserve extended max_context_window (e.g. Astra's 872k vs 272k);
+        # never crush it down to context_window.
+        scaled_max = max(1, int(math.floor(orig_max * modifier))) if modifier is not None else orig_max
+        updated["max_context_window"] = max(context, scaled_max)
     else:
-        updated["truncation_policy"] = {"mode": "tokens", "limit": trunc}
+        updated["max_context_window"] = context
+
+    if override and override.auto_compact_token_limit is not None:
+        updated["auto_compact_token_limit"] = override.auto_compact_token_limit
+    elif "auto_compact_token_limit" in entry and entry["auto_compact_token_limit"] is None:
+        # Explicit upstream null delegates auto-compact threshold to Codex/upstream.
+        updated["auto_compact_token_limit"] = None
+    else:
+        updated["auto_compact_token_limit"] = max(8_000, int(context * 0.8))
+
+    policy = updated.get("truncation_policy")
+    existing_trunc = _positive_int(policy.get("limit")) if isinstance(policy, dict) else None
+    if override and override.truncation_limit is not None:
+        trunc = override.truncation_limit
+        if isinstance(policy, dict):
+            updated["truncation_policy"] = {**policy, "mode": policy.get("mode") or "tokens", "limit": trunc}
+        else:
+            updated["truncation_policy"] = {"mode": "tokens", "limit": trunc}
+    elif existing_trunc is not None:
+        # Preserve upstream truncation_policy.limit verbatim (e.g. Astra's 10k);
+        # never inflate it to 64k.
+        updated["truncation_policy"] = dict(policy)
+    else:
+        trunc = min(64_000, max(8_000, int(context * 0.32)))
+        if isinstance(policy, dict):
+            updated["truncation_policy"] = {**policy, "mode": policy.get("mode") or "tokens", "limit": trunc}
+        else:
+            updated["truncation_policy"] = {"mode": "tokens", "limit": trunc}
     return updated
 
 
 def _parse_tiers(raw: Any) -> frozenset[str]:
     if raw is None:
         return DEFAULT_MODIFIER_TIERS
+    if isinstance(raw, list) and len(raw) == 0:
+        return frozenset()
     if isinstance(raw, str):
         tiers = {raw.strip()} if raw.strip() else set()
     elif isinstance(raw, list):

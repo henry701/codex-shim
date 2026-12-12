@@ -54,6 +54,48 @@ def test_chatgpt_passthrough_upstream_headers_overrides_websocket_beta_for_http(
     assert merged["Authorization"] == "Bearer token"
 
 
+def test_chatgpt_passthrough_upstream_headers_preserves_newer_and_extra_beta_flags():
+    merged = chatgpt_passthrough_upstream_headers(
+        {
+            "OpenAI-Beta": "responses=2026-12-01,astra_features=v2",
+            "x-openai-internal-codex-responses-lite": "1",
+            "x-codex-exclude-stream-fields": "delta.sequence_number",
+        },
+        access_token="token",
+        account_id="acct",
+        accept="text/event-stream",
+    )
+    assert merged["OpenAI-Beta"] == "responses=2026-12-01,astra_features=v2"
+    assert merged["x-openai-internal-codex-responses-lite"] == "1"
+    assert merged["x-codex-exclude-stream-fields"] == "delta.sequence_number"
+
+    ws_rewritten = chatgpt_passthrough_upstream_headers(
+        {"OpenAI-Beta": "responses_websockets=2026-12-01,astra_features=v2"},
+        access_token="token",
+        account_id="acct",
+        accept="text/event-stream",
+    )
+    assert ws_rewritten["OpenAI-Beta"] == "responses=2026-12-01,astra_features=v2"
+
+
+def test_chatgpt_passthrough_generic_headers_does_not_inject_responses_beta():
+    from codex_shim.header_passthrough import chatgpt_passthrough_generic_headers
+
+    merged = chatgpt_passthrough_generic_headers(
+        {
+            "x-openai-tool-output-truncation-policy": "strict",
+            "x-openai-encrypted-tool-arguments": "1",
+        },
+        access_token="token",
+        account_id="acct",
+    )
+    assert "OpenAI-Beta" not in merged
+    assert merged["Authorization"] == "Bearer token"
+    assert merged["chatgpt-account-id"] == "acct"
+    assert merged["x-openai-tool-output-truncation-policy"] == "strict"
+    assert merged["x-openai-encrypted-tool-arguments"] == "1"
+
+
 def test_forwardable_upstream_response_headers_skips_hop_by_hop():
     upstream = CIMultiDict(
         [
