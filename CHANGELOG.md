@@ -39,6 +39,11 @@ and this project does not yet follow semantic versioning (pre-1.0).
   - Recognized `response.cancelled` as a terminal event on WS and SSE relays,
     wired env retry policy into `chatgpt_edge`, and enriched `[chatgpt-proxy]`
     logs with query keys, sizes, content-types, elapsed ms, and error previews.
+  - Added coalesced OAuth token refresh on HTTP/WS 401 across all ChatGPT
+    passthrough surfaces (WS connect, HTTP `/v1/responses`, `/v1/alpha/search`,
+    `/v1/images/*`, and `/v1/{tail:.+}`) so concurrent threads self-heal with a
+    single refresh when a JWT expires mid-session; deduplicated ChatGPT auth
+    loading, SSE relay loops, WS HTTP-fallback blocks, and header builders.
   - Hardened concurrent multi-thread, subagent (`agent_message`), and Dot
     traffic: stopped unscoped HTTP/title requests from broadcast-invalidating
     unrelated active WS chains; reconnected fresh WebSockets when an idle

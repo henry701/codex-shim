@@ -206,3 +206,41 @@ async def test_unscoped_http_invalidation_does_not_nuke_unrelated_ws_threads(tmp
     await shim._invalidate_chatgpt_ws_native_chains(thread_id=None, session_key="sess-dot")
     assert root_lane.last_upstream_chained_response_id(CHATGPT_WS_URL) == "resp_root_1"
     assert dot_lane.last_upstream_chained_response_id(CHATGPT_WS_URL) is None
+
+
+def test_cache_helpers_byte_limits_prune_and_metadata_headers(monkeypatch, tmp_path):
+    from codex_shim.chatgpt_conversation_cache import (
+        configured_max_memory_entries,
+        max_cache_bytes,
+        parse_cache_byte_limit,
+        sanitize_path_segment,
+        thread_id_from_headers,
+    )
+
+    assert parse_cache_byte_limit("") is None
+    assert parse_cache_byte_limit("512") == 512
+    assert parse_cache_byte_limit("2k") == 2048
+    assert parse_cache_byte_limit("3m") == 3 * 1024**2
+    assert parse_cache_byte_limit("1g") == 1024**3
+
+    monkeypatch.setenv("CODEX_SHIM_CHATGPT_CACHE_MAX_BYTES", "16k")
+    assert max_cache_bytes() == 16 * 1024
+    monkeypatch.setenv("CODEX_SHIM_CHATGPT_CACHE_MAX_MEMORY_ENTRIES", "bad")
+    assert configured_max_memory_entries() == 1024
+    monkeypatch.setenv("CODEX_SHIM_CHATGPT_CACHE_MAX_MEMORY_ENTRIES", "42")
+    assert configured_max_memory_entries() == 42
+
+    assert len(sanitize_path_segment("a" * 300)) <= 200
+    assert len(sanitize_path_segment("...")) == 32
+
+    assert thread_id_from_headers({"x-codex-turn-metadata": '{"thread_id":"thr-meta"}'}) == "thr-meta"
+    assert thread_id_from_headers({"x-codex-turn-metadata": "{bad"}) is None
+    assert thread_id_from_headers({"x-codex-window-id": "thr-win:2"}) == "thr-win"
+
+    cache = ChatgptConversationCache(tmp_path)
+    cache.put(_SESSION, "resp_big_1", [{"text": "x" * 2000}], thread_id="t1")
+    cache.put(_SESSION, "resp_big_2", [{"text": "y" * 2000}], thread_id="t2")
+    assert cache.stats()["file_count"] == 2
+    pruned = cache.prune_until(100)
+    assert pruned["file_count"] == 0
+    assert pruned["total_bytes"] == 0

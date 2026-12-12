@@ -270,3 +270,36 @@ def test_catalog_context_empty_apply_to_tiers_disables_global_modifier():
     assert apply_catalog_context_to_entry(astra, tier=CATALOG_TIER_CHATGPT, settings=settings) == astra
     local = {"slug": "local-llama", "context_window": 131072, "max_context_window": 131072}
     assert apply_catalog_context_to_entry(local, tier=CATALOG_TIER_BYOK, settings=settings)["context_window"] == 208896
+
+
+def test_catalog_context_explicit_field_overrides_and_edge_inputs():
+    assert load_catalog_context_settings(None) is None
+    assert load_catalog_context_settings({"catalog_context": {}}) is None
+    settings = load_catalog_context_settings(
+        {
+            "catalog_context": {
+                "modifier": "not-a-number",
+                "apply_to_tiers": "chatgpt",
+                "overrides": {
+                    "custom-model": {
+                        "max_context_window": 500000,
+                        "auto_compact_token_limit": 350000,
+                        "truncation_limit": 12000,
+                    },
+                    "invalid-override": {"context_window": -5},
+                },
+            }
+        }
+    )
+    assert settings is not None
+    assert settings.modifier is None
+    assert "invalid-override" not in settings.overrides
+    assert apply_catalog_context_to_entry({"slug": "no-ctx"}, tier=CATALOG_TIER_BYOK, settings=settings) == {
+        "slug": "no-ctx"
+    }
+    entry = {"slug": "custom-model", "context_window": 128000}
+    updated = apply_catalog_context_to_entry(entry, tier=CATALOG_TIER_BYOK, settings=settings)
+    assert updated["context_window"] == 500000
+    assert updated["max_context_window"] == 500000
+    assert updated["auto_compact_token_limit"] == 350000
+    assert updated["truncation_policy"] == {"mode": "tokens", "limit": 12000}

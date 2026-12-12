@@ -6927,3 +6927,154 @@ def test_response_cancelled_is_terminal_on_ws_and_sse():
     emitter.observe({"type": "response.cancelled", "response": {"id": "resp_1", "status": "cancelled"}})
     assert emitter.saw_terminal is True
     assert emitter.terminal_event == "response.cancelled"
+
+
+@pytest.mark.asyncio
+async def test_coalesced_oauth_refresh_on_401_across_concurrent_requests(monkeypatch, tmp_path):
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(json.dumps({"tokens": {"access_token": "expired-tok", "account_id": "acct-1"}}))
+    monkeypatch.setattr("codex_shim.server.DEFAULT_CODEX_AUTH", auth_file)
+
+    refresh_calls = 0
+
+    def fake_refresh(path):
+        nonlocal refresh_calls
+        refresh_calls += 1
+        auth_file.write_text(json.dumps({"tokens": {"access_token": "fresh-tok", "account_id": "acct-1"}}))
+        return True
+
+    monkeypatch.setattr("codex_shim.discover.refresh_codex_auth_tokens", fake_refresh)
+    settings = tmp_path / "settings.json"
+    settings.write_text("{}")
+    shim = ShimServer(settings)
+
+    results = await asyncio.gather(
+        shim._refresh_chatgpt_auth("expired-tok"),
+        shim._refresh_chatgpt_auth("expired-tok"),
+        shim._refresh_chatgpt_auth("expired-tok"),
+    )
+    assert refresh_calls == 1
+    assert results == [("fresh-tok", "acct-1")] * 3
+
+
+@pytest.mark.asyncio
+async def test_catchall_proxy_refreshes_expired_token_on_401_and_streams_sse(monkeypatch, tmp_path):
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(json.dumps({"tokens": {"access_token": "old-tok", "account_id": "acct-1"}}))
+    monkeypatch.setattr("codex_shim.server.DEFAULT_CODEX_AUTH", auth_file)
+    monkeypatch.setattr("codex_shim.discover.refresh_codex_auth_tokens", lambda _p: (
+        auth_file.write_text(json.dumps({"tokens": {"access_token": "new-tok", "account_id": "acct-1"}})) or True
+    ))
+
+    seen_auth: list[str] = []
+    orig_request = ClientSession.request
+
+    class FakeContent:
+        def __init__(self, chunks: list[bytes]):
+            self._chunks = chunks
+
+        async def iter_any(self):
+            for chunk in self._chunks:
+                yield chunk
+
+    class FakeUpstream:
+        def __init__(self, status: int, body: bytes = b"", headers: dict[str, str] | None = None):
+            self.status = status
+            self._body = body
+            self.headers = headers or {"Content-Type": "application/json"}
+            self.content = FakeContent([body])
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def read(self) -> bytes:
+            return self._body
+
+    def fake_request(self, method, url, *args, **kwargs):
+        if not str(url).startswith("https://chatgpt.com/"):
+            return orig_request(self, method, url, *args, **kwargs)
+        auth_header = (kwargs.get("headers") or {}).get("Authorization", "")
+        seen_auth.append(auth_header)
+        if auth_header == "Bearer old-tok":
+            return FakeUpstream(401, b'{"error":"expired"}')
+        if str(url).endswith("/alpha/stream"):
+            return FakeUpstream(200, b'data: {"ok":true}\n\n', {"Content-Type": "text/event-stream"})
+        return FakeUpstream(200, b'{"refreshed":true}')
+
+    monkeypatch.setattr("codex_shim.server.ClientSession.request", fake_request)
+    settings = tmp_path / "settings.json"
+    settings.write_text("{}")
+    shim_client = TestClient(TestServer(ShimServer(settings).app()))
+    await shim_client.start_server()
+    try:
+        r1 = await shim_client.get("/v1/alpha/history/v2")
+        assert r1.status == 200
+        assert await r1.json() == {"refreshed": True}
+        assert seen_auth == ["Bearer old-tok", "Bearer new-tok"]
+
+        r2 = await shim_client.get("/v1/alpha/stream")
+        assert r2.status == 200
+        assert 'data: {"ok":true}' in await r2.text()
+    finally:
+        await shim_client.close()
+
+
+@pytest.mark.asyncio
+async def test_chatgpt_ws_connect_401_refreshes_token_and_retries_ws(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock, MagicMock
+    from multidict import CIMultiDict
+    from codex_shim.ws_passthrough import WsPassthroughConnectError
+
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(json.dumps({"tokens": {"access_token": "old-tok", "account_id": "acct-1"}}))
+    monkeypatch.setattr("codex_shim.server.DEFAULT_CODEX_AUTH", auth_file)
+    monkeypatch.setattr("codex_shim.discover.refresh_codex_auth_tokens", lambda _p: (
+        auth_file.write_text(json.dumps({"tokens": {"access_token": "new-tok", "account_id": "acct-1"}})) or True
+    ))
+
+    settings = tmp_path / "settings.json"
+    settings.write_text("{}")
+    shim = ShimServer(settings)
+    http_fallback = AsyncMock()
+    monkeypatch.setattr(shim, "_handle_chatgpt_response_create_websocket_http", http_fallback)
+
+    seen_headers: list[dict[str, str]] = []
+
+    async def fake_connect(url, headers):
+        seen_headers.append(dict(headers))
+        if headers.get("Authorization") == "Bearer old-tok":
+            raise WsPassthroughConnectError("401 Unauthorized", status=401)
+        return {}, False
+
+    passthrough = MagicMock()
+    passthrough.client_ws = AsyncMock()
+    passthrough.client_session = AsyncMock()
+    passthrough.connect_upstream = AsyncMock(side_effect=fake_connect)
+    passthrough.last_upstream_chained_response_id = MagicMock(return_value=None)
+    passthrough.send_response_create = AsyncMock()
+    passthrough.relay_until_terminal = AsyncMock(
+        return_value={"type": "response.completed", "response": {"id": "resp_ok"}}
+    )
+    passthrough.note_thread_id = MagicMock()
+    passthrough.note_session_key = MagicMock()
+    passthrough.note_chained_response = MagicMock()
+
+    request = MagicMock()
+    request.headers = CIMultiDict({"session-id": "sess-401", "thread-id": "thr-401"})
+    payload = {"type": "response.create", "model": "codex-gpt-6-3-astra", "input": []}
+    target = ShimServer._WsPassthroughTarget(
+        kind="chatgpt",
+        requested_slug="codex-gpt-6-3-astra",
+        upstream_model="gpt-6.3-astra",
+        response_model_override="codex-gpt-6-3-astra",
+        access_token="old-tok",
+        account_id="acct-1",
+    )
+
+    handled = await shim._handle_chatgpt_ws_passthrough_response_create(request, passthrough, payload, target)
+    assert handled is True
+    http_fallback.assert_not_awaited()
+    assert [h["Authorization"] for h in seen_headers] == ["Bearer old-tok", "Bearer new-tok"]

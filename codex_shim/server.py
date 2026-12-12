@@ -224,6 +224,28 @@ _CATALOG_REFRESH_INITIAL_DELAY_SEC: float | None = _CATALOG_REFRESH_INITIAL_DELA
 _STARTUP_REFRESH_TIMEOUT_SEC = 8.0
 
 
+def _load_chatgpt_auth_tokens() -> tuple[str | None, str, str | None]:
+    """Read ChatGPT Codex OAuth tokens from ``~/.codex/auth.json``.
+
+    Returns ``(access_token, account_id, error_detail)``. Single source of truth
+    for every ChatGPT passthrough surface (HTTP, WS, search, images, proxy).
+    """
+    auth_path = DEFAULT_CODEX_AUTH.expanduser()
+    try:
+        auth = json.loads(auth_path.read_text())
+    except FileNotFoundError:
+        return None, "", "~/.codex/auth.json not found"
+    except json.JSONDecodeError:
+        return None, "", "auth.json is not valid JSON"
+    tokens = auth.get("tokens") if isinstance(auth, dict) else None
+    tokens = tokens if isinstance(tokens, dict) else {}
+    access_token = tokens.get("access_token")
+    if not isinstance(access_token, str) or not access_token:
+        return None, "", "auth.json has no access_token"
+    account_id = str(tokens.get("account_id") or "")
+    return access_token, account_id, None
+
+
 def _chatgpt_conversations_dir() -> Path:
     raw = os.environ.get("CODEX_SHIM_CHATGPT_CONVERSATIONS_DIR", "").strip()
     if raw:
@@ -326,8 +348,29 @@ class ShimServer:
         self._chatgpt_conversation_cache = ChatgptConversationCache(_chatgpt_conversations_dir())
         self.picker_token = secrets.token_urlsafe(32)
         self._chatgpt_compaction_locks: dict[str, asyncio.Lock] = {}
+        self._chatgpt_auth_refresh_lock = asyncio.Lock()
         self._compact_timeout = ClientTimeout(total=300, sock_connect=120, sock_read=300)
         self._active_ws_passthroughs: dict[int, WsPassthroughSession] = {}
+
+    async def _refresh_chatgpt_auth(self, failed_token: str) -> tuple[str, str] | None:
+        """Coalesced single OAuth refresh on 401 so concurrent threads self-heal."""
+        from .discover import refresh_codex_auth_tokens
+
+        async with self._chatgpt_auth_refresh_lock:
+            current, account_id, _ = _load_chatgpt_auth_tokens()
+            if current and current != failed_token:
+                return current, account_id
+            refreshed = await asyncio.to_thread(
+                refresh_codex_auth_tokens,
+                DEFAULT_CODEX_AUTH.expanduser(),
+            )
+            if not refreshed:
+                return None
+            new_token, new_account_id, _ = _load_chatgpt_auth_tokens()
+            if not new_token:
+                return None
+            print("[chatgpt-auth] refreshed expired OAuth token after 401", flush=True)
+            return new_token, new_account_id
 
     def _register_ws_passthrough(self, passthrough: WsPassthroughSession) -> None:
         self._active_ws_passthroughs[id(passthrough)] = passthrough
@@ -391,16 +434,9 @@ class ShimServer:
             lite_mode=_has_chatgpt_responses_lite_header(request.headers),
         )
         forwarded["model"] = upstream_model
-        auth_path = DEFAULT_CODEX_AUTH.expanduser()
-        try:
-            auth = json.loads(auth_path.read_text())
-        except FileNotFoundError:
-            raise web.HTTPUnauthorized(text="~/.codex/auth.json not found")
-        tokens = auth.get("tokens") or {}
-        access_token = tokens.get("access_token")
-        account_id = tokens.get("account_id") or ""
+        access_token, account_id, auth_err = _load_chatgpt_auth_tokens()
         if not access_token:
-            raise web.HTTPUnauthorized(text="auth.json has no access_token")
+            raise web.HTTPUnauthorized(text=auth_err or "~/.codex/auth.json not found")
         headers = _chatgpt_passthrough_upstream_headers(
             request,
             access_token=access_token,
@@ -1244,16 +1280,9 @@ class ShimServer:
                         flush=True,
                     )
                     body["model"] = upstream_model
-        auth_path = DEFAULT_CODEX_AUTH.expanduser()
-        try:
-            auth = json.loads(auth_path.read_text())
-        except (FileNotFoundError, json.JSONDecodeError) as exc:
-            raise web.HTTPUnauthorized(text="~/.codex/auth.json not found") from exc
-        tokens = auth.get("tokens") or {}
-        access_token = tokens.get("access_token")
-        account_id = tokens.get("account_id") or ""
+        access_token, account_id, auth_err = _load_chatgpt_auth_tokens()
         if not access_token:
-            raise web.HTTPUnauthorized(text="auth.json has no access_token")
+            raise web.HTTPUnauthorized(text=auth_err or "~/.codex/auth.json not found")
         headers = _chatgpt_passthrough_upstream_headers(
             request,
             access_token=access_token,
@@ -1275,6 +1304,27 @@ class ShimServer:
                 headers=headers,
                 disconnect_fn=lambda: _request_disconnected(request),
             )
+            if posted.status == 401:
+                refreshed = await self._refresh_chatgpt_auth(access_token)
+                if refreshed is not None:
+                    if posted.response is not None:
+                        posted.response.release()
+                    access_token, account_id = refreshed
+                    headers = _chatgpt_passthrough_upstream_headers(
+                        request,
+                        access_token=access_token,
+                        account_id=account_id,
+                        accept="application/json",
+                        default_beta=None,
+                        rewrite_ws_beta=False,
+                    )
+                    posted = await post_chatgpt_with_retry(
+                        session,
+                        url,
+                        json=body,
+                        headers=headers,
+                        disconnect_fn=lambda: _request_disconnected(request),
+                    )
             upstream = posted.response
             upstream_forward_headers = observe_upstream_response(surface, upstream)
             if posted.status >= 400 or upstream is None:
@@ -1319,16 +1369,9 @@ class ShimServer:
         tail = str(request.match_info.get("tail") or "").lstrip("/")
         if not tail:
             raise web.HTTPNotFound()
-        auth_path = DEFAULT_CODEX_AUTH.expanduser()
-        try:
-            auth = json.loads(auth_path.read_text())
-        except (FileNotFoundError, json.JSONDecodeError) as exc:
-            raise web.HTTPUnauthorized(text="~/.codex/auth.json not found") from exc
-        tokens = auth.get("tokens") or {}
-        access_token = tokens.get("access_token")
-        account_id = tokens.get("account_id") or ""
+        access_token, account_id, auth_err = _load_chatgpt_auth_tokens()
         if not access_token:
-            raise web.HTTPUnauthorized(text="auth.json has no access_token")
+            raise web.HTTPUnauthorized(text=auth_err or "~/.codex/auth.json not found")
 
         query = f"?{request.query_string}" if request.query_string else ""
         if request.headers.get("Upgrade", "").lower() == "websocket":
@@ -1364,53 +1407,65 @@ class ShimServer:
         query_keys = sorted(set(request.query.keys()))
         query_note = f" query_keys={query_keys}" if query_keys else ""
         async with ClientSession(timeout=self.timeout) as session:
-            async with session.request(
-                request.method,
-                url,
-                data=raw_body if raw_body else None,
-                headers=headers,
-                allow_redirects=False,
-            ) as upstream:
-                upstream_headers = observe_upstream_response(f"chatgpt-proxy:{tail}", upstream)
-                upstream_ct = (upstream.headers.get("Content-Type") or "").lower()
-                if "text/event-stream" in upstream_ct:
+            for attempt in range(2):
+                async with session.request(
+                    request.method,
+                    url,
+                    data=raw_body if raw_body else None,
+                    headers=headers,
+                    allow_redirects=False,
+                ) as upstream:
+                    if upstream.status == 401 and attempt == 0:
+                        refreshed = await self._refresh_chatgpt_auth(access_token)
+                        if refreshed is not None:
+                            access_token, account_id = refreshed
+                            headers = chatgpt_passthrough_generic_headers(
+                                request.headers,
+                                access_token=access_token,
+                                account_id=account_id,
+                            )
+                            continue
+                    upstream_headers = observe_upstream_response(f"chatgpt-proxy:{tail}", upstream)
+                    upstream_ct = (upstream.headers.get("Content-Type") or "").lower()
+                    if "text/event-stream" in upstream_ct:
+                        print(
+                            f"[chatgpt-proxy] {request.method} /v1/{tail}{query_note} "
+                            f"req_bytes={len(raw_body)} status={upstream.status} ct={upstream_ct} stream=true",
+                            flush=True,
+                        )
+                        response = web.StreamResponse(status=upstream.status)
+                        apply_upstream_headers_to_response(response, upstream_headers)
+                        await response.prepare(request)
+                        total_bytes = 0
+                        async for chunk in upstream.content.iter_any():
+                            if not chunk:
+                                continue
+                            total_bytes += len(chunk)
+                            await response.write(chunk)
+                        await response.write_eof()
+                        elapsed_ms = int((time.monotonic() - started) * 1000)
+                        print(
+                            f"[chatgpt-proxy] {request.method} /v1/{tail} stream-end "
+                            f"resp_bytes={total_bytes} elapsed={elapsed_ms}ms",
+                            flush=True,
+                        )
+                        return response
+                    body = await upstream.read()
+                    elapsed_ms = int((time.monotonic() - started) * 1000)
+                    err_note = ""
+                    if upstream.status >= 400 and body:
+                        preview = body[:300].decode("utf-8", "replace").replace("\n", " ")
+                        err_note = f" err={preview!r}"
                     print(
                         f"[chatgpt-proxy] {request.method} /v1/{tail}{query_note} "
-                        f"req_bytes={len(raw_body)} status={upstream.status} ct={upstream_ct} stream=true",
+                        f"req_bytes={len(raw_body)} status={upstream.status} ct={upstream_ct or '-'} "
+                        f"resp_bytes={len(body)} elapsed={elapsed_ms}ms{err_note}",
                         flush=True,
                     )
-                    response = web.StreamResponse(status=upstream.status)
+                    response = web.Response(status=upstream.status, body=body)
                     apply_upstream_headers_to_response(response, upstream_headers)
-                    await response.prepare(request)
-                    total_bytes = 0
-                    async for chunk in upstream.content.iter_any():
-                        if not chunk:
-                            continue
-                        total_bytes += len(chunk)
-                        await response.write(chunk)
-                    await response.write_eof()
-                    elapsed_ms = int((time.monotonic() - started) * 1000)
-                    print(
-                        f"[chatgpt-proxy] {request.method} /v1/{tail} stream-end "
-                        f"resp_bytes={total_bytes} elapsed={elapsed_ms}ms",
-                        flush=True,
-                    )
                     return response
-                body = await upstream.read()
-                elapsed_ms = int((time.monotonic() - started) * 1000)
-                err_note = ""
-                if upstream.status >= 400 and body:
-                    preview = body[:300].decode("utf-8", "replace").replace("\n", " ")
-                    err_note = f" err={preview!r}"
-                print(
-                    f"[chatgpt-proxy] {request.method} /v1/{tail}{query_note} "
-                    f"req_bytes={len(raw_body)} status={upstream.status} ct={upstream_ct or '-'} "
-                    f"resp_bytes={len(body)} elapsed={elapsed_ms}ms{err_note}",
-                    flush=True,
-                )
-                response = web.Response(status=upstream.status, body=body)
-                apply_upstream_headers_to_response(response, upstream_headers)
-                return response
+        raise web.HTTPBadGateway(text="chatgpt proxy retry exhausted")
 
     async def _proxy_chatgpt_codex_ws(
         self,
@@ -1621,13 +1676,7 @@ class ShimServer:
     async def _resolve_ws_passthrough_target(self, payload: dict[str, Any]) -> _WsPassthroughTarget | None:
         requested = str(payload.get("model") or "")
         if is_chatgpt_passthrough_slug(requested):
-            auth_path = DEFAULT_CODEX_AUTH.expanduser()
-            try:
-                auth = json.loads(auth_path.read_text())
-            except (FileNotFoundError, json.JSONDecodeError):
-                return None
-            tokens = auth.get("tokens") or {}
-            access_token = tokens.get("access_token")
+            access_token, account_id, _ = _load_chatgpt_auth_tokens()
             if not access_token:
                 return None
             upstream_model = chatgpt_upstream_model(requested)
@@ -1637,7 +1686,7 @@ class ShimServer:
                 upstream_model=upstream_model,
                 response_model_override=requested if requested != upstream_model else None,
                 access_token=access_token,
-                account_id=tokens.get("account_id") or "",
+                account_id=account_id,
             )
         body = await self._maybe_apply_auto_router(dict(payload))
         model = str(body.get("model") or requested)
@@ -1762,23 +1811,20 @@ class ShimServer:
     ) -> bool:
         raw_body = {k: v for k, v in payload.items() if k != "type"}
         scope = self._cache_scope(request, body=raw_body)
+        access_token = target.access_token or ""
+        account_id = target.account_id or ""
         headers = chatgpt_passthrough_ws_upstream_headers(
             request.headers,
-            access_token=target.access_token or "",
-            account_id=target.account_id or "",
+            access_token=access_token,
+            account_id=account_id,
         )
         upstream_url = CHATGPT_WS_URL
         source = "chatgpt-passthrough-ws"
         passthrough.note_thread_id(scope.thread_id)
         passthrough.note_session_key(scope.session_key)
 
-        try:
-            _, connection_reused = await passthrough.connect_upstream(
-                upstream_url,
-                headers,
-            )
-        except WsPassthroughConnectError as exc:
-            print(f"[ws-passthrough] upstream connect failed; http-fallback url={upstream_url} err={exc}", flush=True)
+        async def _fallback_to_http(reason: str) -> bool:
+            print(reason, flush=True)
             await self._handle_chatgpt_response_create_websocket_http(
                 request,
                 passthrough.client_ws,
@@ -1787,6 +1833,49 @@ class ShimServer:
                 http_session=passthrough.client_session,
             )
             return True
+
+        try:
+            _, connection_reused = await passthrough.connect_upstream(
+                upstream_url,
+                headers,
+            )
+        except WsPassthroughConnectError as exc:
+            if exc.status == 401 and access_token:
+                refreshed = await self._refresh_chatgpt_auth(access_token)
+                if refreshed is not None:
+                    access_token, account_id = refreshed
+                    target = self._WsPassthroughTarget(
+                        kind=target.kind,
+                        requested_slug=target.requested_slug,
+                        upstream_model=target.upstream_model,
+                        response_model_override=target.response_model_override,
+                        route=target.route,
+                        access_token=access_token,
+                        account_id=account_id,
+                    )
+                    headers = chatgpt_passthrough_ws_upstream_headers(
+                        request.headers,
+                        access_token=access_token,
+                        account_id=account_id,
+                    )
+                    try:
+                        _, connection_reused = await passthrough.connect_upstream(
+                            upstream_url,
+                            headers,
+                        )
+                    except WsPassthroughConnectError as retry_exc:
+                        return await _fallback_to_http(
+                            f"[ws-passthrough] upstream connect after 401 refresh failed; "
+                            f"http-fallback url={upstream_url} err={retry_exc}"
+                        )
+                else:
+                    return await _fallback_to_http(
+                        f"[ws-passthrough] upstream connect failed; http-fallback url={upstream_url} err={exc}"
+                    )
+            else:
+                return await _fallback_to_http(
+                    f"[ws-passthrough] upstream connect failed; http-fallback url={upstream_url} err={exc}"
+                )
 
         force_expand = False
         handshake_probe = _is_ws_handshake_probe(raw_body)
@@ -1842,19 +1931,10 @@ class ShimServer:
                                 headers,
                             )
                         except WsPassthroughConnectError as retry_exc:
-                            print(
+                            return await _fallback_to_http(
                                 f"[ws-passthrough] upstream reconnect after throttle failed; "
-                                f"http-fallback url={upstream_url} err={retry_exc}",
-                                flush=True,
+                                f"http-fallback url={upstream_url} err={retry_exc}"
                             )
-                            await self._handle_chatgpt_response_create_websocket_http(
-                                request,
-                                passthrough.client_ws,
-                                payload,
-                                target,
-                                http_session=passthrough.client_session,
-                            )
-                            return True
                         continue
                     if connection_reused and attempt == 0:
                         print(
@@ -1864,18 +1944,9 @@ class ShimServer:
                         )
                         stale_reused_reconnect = True
                         break
-                    print(
-                        f"[ws-passthrough] upstream relay failed; http-fallback url={upstream_url} err={exc}",
-                        flush=True,
+                    return await _fallback_to_http(
+                        f"[ws-passthrough] upstream relay failed; http-fallback url={upstream_url} err={exc}"
                     )
-                    await self._handle_chatgpt_response_create_websocket_http(
-                        request,
-                        passthrough.client_ws,
-                        payload,
-                        target,
-                        http_session=passthrough.client_session,
-                    )
-                    return True
             if stale_reused_reconnect:
                 force_expand = True
                 connection_reused = False
@@ -1886,18 +1957,9 @@ class ShimServer:
                         headers,
                     )
                 except WsPassthroughConnectError as exc:
-                    print(
-                        f"[ws-passthrough] reconnect after stale lane failed; http-fallback url={upstream_url} err={exc}",
-                        flush=True,
+                    return await _fallback_to_http(
+                        f"[ws-passthrough] reconnect after stale lane failed; http-fallback url={upstream_url} err={exc}"
                     )
-                    await self._handle_chatgpt_response_create_websocket_http(
-                        request,
-                        passthrough.client_ws,
-                        payload,
-                        target,
-                        http_session=passthrough.client_session,
-                    )
-                    return True
                 continue
             if (
                 terminal is not None
@@ -1918,18 +1980,9 @@ class ShimServer:
                         headers,
                     )
                 except WsPassthroughConnectError as exc:
-                    print(
-                        f"[ws-passthrough] reconnect after prev_id error failed; http-fallback url={upstream_url} err={exc}",
-                        flush=True,
+                    return await _fallback_to_http(
+                        f"[ws-passthrough] reconnect after prev_id error failed; http-fallback url={upstream_url} err={exc}"
                     )
-                    await self._handle_chatgpt_response_create_websocket_http(
-                        request,
-                        passthrough.client_ws,
-                        payload,
-                        target,
-                        http_session=passthrough.client_session,
-                    )
-                    return True
                 continue
             if (
                 attempt == 1
@@ -1937,18 +1990,7 @@ class ShimServer:
                 and is_previous_response_id_upstream_event(terminal)
                 and raw_body.get("previous_response_id")
             ):
-                print(
-                    "[chatgpt-ws] expand retry still failed; http-fallback",
-                    flush=True,
-                )
-                await self._handle_chatgpt_response_create_websocket_http(
-                    request,
-                    passthrough.client_ws,
-                    payload,
-                    target,
-                    http_session=passthrough.client_session,
-                )
-                return True
+                return await _fallback_to_http("[chatgpt-ws] expand retry still failed; http-fallback")
             break
 
         if collector.completed_response_id:
@@ -2052,19 +2094,9 @@ class ShimServer:
                 )
             return
         if is_chatgpt_passthrough_slug(str(payload.get("model") or "")):
-            auth_path = DEFAULT_CODEX_AUTH.expanduser()
-            try:
-                auth = json.loads(auth_path.read_text())
-            except FileNotFoundError:
-                await _write_ws_error(ws, 401, "unauthorized", "~/.codex/auth.json not found")
-                return
-            except json.JSONDecodeError:
-                await _write_ws_error(ws, 401, "unauthorized", "auth.json is not valid JSON")
-                return
-            tokens = auth.get("tokens") or {}
-            access_token = tokens.get("access_token")
+            access_token, account_id, auth_err = _load_chatgpt_auth_tokens()
             if not access_token:
-                await _write_ws_error(ws, 401, "unauthorized", "auth.json has no access_token")
+                await _write_ws_error(ws, 401, "unauthorized", auth_err or "~/.codex/auth.json not found")
                 return
             upstream_model = chatgpt_upstream_model(str(payload.get("model") or ""))
             requested = str(payload.get("model") or "")
@@ -2074,7 +2106,7 @@ class ShimServer:
                 upstream_model=upstream_model,
                 response_model_override=requested if requested != upstream_model else None,
                 access_token=access_token,
-                account_id=tokens.get("account_id") or "",
+                account_id=account_id,
             )
             async with ClientSession(timeout=self.timeout) as http_session:
                 await self._handle_chatgpt_response_create_websocket_http(
@@ -2995,6 +3027,97 @@ class ShimServer:
             items,
         )
 
+    async def _relay_chatgpt_sse_stream(
+        self,
+        *,
+        guard: StreamGuard,
+        request: web.Request,
+        response: web.StreamResponse,
+        upstream: Any,
+        collector: ChatgptPassthroughResponseCollector,
+        emitter: ChatgptRelayEmitter,
+        raw_body: dict[str, Any],
+        response_model_override: str | None,
+        rewrite_from: set[str],
+    ) -> None:
+        try:
+            async for line in guard.iter_sse(request=request):
+                if line == "[DONE]":
+                    guard.mark_upstream_done()
+                    break
+                try:
+                    payload = json.loads(line)
+                except json.JSONDecodeError:
+                    await _safe_write(response, f"data: {line}\n\n".encode())
+                    continue
+                collector.record(payload)
+                if response_model_override:
+                    _rewrite_response_model(
+                        payload, response_model_override, from_models=rewrite_from
+                    )
+                if isinstance(payload, dict):
+                    emitter.observe(payload)
+                if payload.get("type") == "response.completed":
+                    response_obj = payload.get("response")
+                    usage = response_obj.get("usage") if isinstance(response_obj, dict) else None
+                    observe_upstream_response(
+                        "chatgpt-passthrough",
+                        upstream,
+                        usage=usage if isinstance(usage, dict) else None,
+                    )
+                await _write_sse(response, payload)
+        except ClientError as exc:
+            await guard.note_upstream_disconnect(exc)
+        finally:
+            self._cache_collected_turn(request, raw_body, collector)
+
+    async def _post_chatgpt_with_auth_refresh(
+        self,
+        session: ClientSession,
+        *,
+        request: web.Request,
+        url: str,
+        forwarded: dict[str, Any],
+        access_token: str,
+        account_id: str,
+        accept: str,
+        disconnect_fn: Any,
+    ) -> Any:
+        headers = _chatgpt_passthrough_upstream_headers(
+            request,
+            access_token=access_token,
+            account_id=account_id,
+            accept=accept,
+        )
+        _log_chatgpt_passthrough_trace(request, forwarded, headers, phase="pre-upstream")
+        posted = await post_chatgpt_with_retry(
+            session,
+            url,
+            json=forwarded,
+            headers=headers,
+            disconnect_fn=disconnect_fn,
+        )
+        if posted.status == 401:
+            refreshed = await self._refresh_chatgpt_auth(access_token)
+            if refreshed is not None:
+                if posted.response is not None:
+                    posted.response.release()
+                new_token, new_account_id = refreshed
+                headers = _chatgpt_passthrough_upstream_headers(
+                    request,
+                    access_token=new_token,
+                    account_id=new_account_id,
+                    accept=accept,
+                )
+                posted = await post_chatgpt_with_retry(
+                    session,
+                    url,
+                    json=forwarded,
+                    headers=headers,
+                    disconnect_fn=disconnect_fn,
+                )
+        return posted
+
     async def _chatgpt_passthrough(
         self,
         request: web.Request,
@@ -3014,26 +3137,9 @@ class ShimServer:
         requested = response_model_override or str(body.get("model") or "")
         if allow_byok_fallback and _input_has_compaction_trigger(body.get("input")):
             allow_byok_fallback = False
-        auth_path = DEFAULT_CODEX_AUTH.expanduser()
-        try:
-            auth = json.loads(auth_path.read_text())
-        except FileNotFoundError:
-            if allow_byok_fallback:
-                fallback = await self._maybe_passthrough_byok_fallback(
-                    request,
-                    body,
-                    requested=requested,
-                    response_slug=requested,
-                    status=401,
-                    detail="~/.codex/auth.json not found",
-                )
-                if fallback is not None:
-                    return fallback
-            raise web.HTTPUnauthorized(text="~/.codex/auth.json not found")
-        tokens = auth.get("tokens") or {}
-        access_token = tokens.get("access_token")
-        account_id = tokens.get("account_id") or ""
+        access_token, account_id, auth_err = _load_chatgpt_auth_tokens()
         if not access_token:
+            detail = auth_err or "~/.codex/auth.json not found"
             if allow_byok_fallback:
                 fallback = await self._maybe_passthrough_byok_fallback(
                     request,
@@ -3041,11 +3147,11 @@ class ShimServer:
                     requested=requested,
                     response_slug=requested,
                     status=401,
-                    detail="auth.json has no access_token",
+                    detail=detail,
                 )
                 if fallback is not None:
                     return fallback
-            raise web.HTTPUnauthorized(text="auth.json has no access_token")
+            raise web.HTTPUnauthorized(text=detail)
         scope = self._cache_scope(request, body=body)
         if invalidate_ws_chains:
             await self._invalidate_chatgpt_ws_native_chains(
@@ -3064,13 +3170,7 @@ class ShimServer:
         rewrite_from = _chatgpt_response_model_aliases(
             str(forwarded["model"]) if forwarded.get("model") else None
         )
-        headers = _chatgpt_passthrough_upstream_headers(
-            request,
-            access_token=access_token,
-            account_id=account_id,
-            accept="text/event-stream" if forwarded.get("stream") else "application/json",
-        )
-        _log_chatgpt_passthrough_trace(request, forwarded, headers, phase="pre-upstream")
+        accept = "text/event-stream" if forwarded.get("stream") else "application/json"
         url = "https://chatgpt.com/backend-api/codex/responses"
         log_upstream_request("chatgpt-passthrough", url, forwarded)
 
@@ -3092,11 +3192,14 @@ class ShimServer:
                     emitter,
                     label="chatgpt-passthrough",
                 ) as guard:
-                    posted = await post_chatgpt_with_retry(
+                    posted = await self._post_chatgpt_with_auth_refresh(
                         session,
-                        url,
-                        json=forwarded,
-                        headers=headers,
+                        request=request,
+                        url=url,
+                        forwarded=forwarded,
+                        access_token=access_token,
+                        account_id=account_id,
+                        accept=accept,
                         disconnect_fn=disconnect_fn,
                     )
                     upstream = posted.response
@@ -3125,43 +3228,27 @@ class ShimServer:
                         stream=True,
                     )
                     guard.attach_upstream(upstream)
-                    try:
-                        async for line in guard.iter_sse(request=request):
-                            if line == "[DONE]":
-                                guard.mark_upstream_done()
-                                break
-                            try:
-                                payload = json.loads(line)
-                            except json.JSONDecodeError:
-                                await _safe_write(response, f"data: {line}\n\n".encode())
-                                continue
-                            collector.record(payload)
-                            if response_model_override:
-                                _rewrite_response_model(
-                                    payload, response_model_override, from_models=rewrite_from
-                                )
-                            if isinstance(payload, dict):
-                                emitter.observe(payload)
-                            if payload.get("type") == "response.completed":
-                                response_obj = payload.get("response")
-                                usage = response_obj.get("usage") if isinstance(response_obj, dict) else None
-                                observe_upstream_response(
-                                    "chatgpt-passthrough",
-                                    upstream,
-                                    usage=usage if isinstance(usage, dict) else None,
-                                )
-                            await _write_sse(response, payload)
-                    except ClientError as exc:
-                        await guard.note_upstream_disconnect(exc)
-                    finally:
-                        self._cache_collected_turn(request, raw_body, collector)
+                    await self._relay_chatgpt_sse_stream(
+                        guard=guard,
+                        request=request,
+                        response=response,
+                        upstream=upstream,
+                        collector=collector,
+                        emitter=emitter,
+                        raw_body=raw_body,
+                        response_model_override=response_model_override,
+                        rewrite_from=rewrite_from,
+                    )
             return response
         async with ClientSession(timeout=self.timeout) as session:
-            posted = await post_chatgpt_with_retry(
+            posted = await self._post_chatgpt_with_auth_refresh(
                 session,
-                url,
-                json=forwarded,
-                headers=headers,
+                request=request,
+                url=url,
+                forwarded=forwarded,
+                access_token=access_token,
+                account_id=account_id,
+                accept=accept,
                 disconnect_fn=disconnect_fn,
             )
             upstream = posted.response
@@ -3309,36 +3396,17 @@ class ShimServer:
                 label="chatgpt-passthrough",
                 upstream=upstream,
             ) as guard:
-                try:
-                    async for line in guard.iter_sse(request=request):
-                        if line == "[DONE]":
-                            guard.mark_upstream_done()
-                            break
-                        try:
-                            payload = json.loads(line)
-                        except json.JSONDecodeError:
-                            await _safe_write(response, f"data: {line}\n\n".encode())
-                            continue
-                        collector.record(payload)
-                        if response_model_override:
-                            _rewrite_response_model(
-                                payload, response_model_override, from_models=rewrite_from
-                            )
-                        if isinstance(payload, dict):
-                            emitter.observe(payload)
-                        if payload.get("type") == "response.completed":
-                            response_obj = payload.get("response")
-                            usage = response_obj.get("usage") if isinstance(response_obj, dict) else None
-                            observe_upstream_response(
-                                "chatgpt-passthrough",
-                                upstream,
-                                usage=usage if isinstance(usage, dict) else None,
-                            )
-                        await _write_sse(response, payload)
-                except ClientError as exc:
-                    await guard.note_upstream_disconnect(exc)
-                finally:
-                    self._cache_collected_turn(request, raw_body, collector)
+                await self._relay_chatgpt_sse_stream(
+                    guard=guard,
+                    request=request,
+                    response=response,
+                    upstream=upstream,
+                    collector=collector,
+                    emitter=emitter,
+                    raw_body=raw_body,
+                    response_model_override=response_model_override,
+                    rewrite_from=rewrite_from,
+                )
             return response
 
     async def _chatgpt_compact_passthrough(
@@ -3348,37 +3416,21 @@ class ShimServer:
         upstream_model: str | None = None,
     ) -> web.StreamResponse:
         requested = str(body.get("model") or "")
-        auth_path = DEFAULT_CODEX_AUTH.expanduser()
-        try:
-            auth = json.loads(auth_path.read_text())
-        except FileNotFoundError:
-            fallback = await self._maybe_passthrough_byok_fallback(
-                request,
-                body,
-                requested=requested,
-                response_slug=requested,
-                status=401,
-                detail="~/.codex/auth.json not found",
-                compact=True,
-            )
-            if fallback is not None:
-                return fallback
-            raise web.HTTPUnauthorized(text="~/.codex/auth.json not found")
-        tokens = auth.get("tokens") or {}
-        access_token = tokens.get("access_token")
+        access_token, _, auth_err = _load_chatgpt_auth_tokens()
         if not access_token:
+            detail = auth_err or "~/.codex/auth.json not found"
             fallback = await self._maybe_passthrough_byok_fallback(
                 request,
                 body,
                 requested=requested,
                 response_slug=requested,
                 status=401,
-                detail="auth.json has no access_token",
+                detail=detail,
                 compact=True,
             )
             if fallback is not None:
                 return fallback
-            raise web.HTTPUnauthorized(text="auth.json has no access_token")
+            raise web.HTTPUnauthorized(text=detail)
         forwarded = _sanitize_chatgpt_compact_passthrough_body(
             body,
             lite_mode=_has_chatgpt_responses_lite_header(request.headers),
