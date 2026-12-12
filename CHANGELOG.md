@@ -55,6 +55,12 @@ and this project does not yet follow semantic versioning (pre-1.0).
     `response.interrupt`/`response.cancel` frames on closed lanes without
     emitting synthetic 400 errors.
 
+  - Enforced strict CI quality gates in `.github/workflows/ci.yml`: added a
+    parallel `dry` job running `jscpd@4` with `.jscpd.json` (`<= 1.0%`
+    duplication, `minLines: 8`, `minTokens: 60`), kept `--cov-fail-under=95`
+    (`-m "not integration"`), and removed top remaining clones across
+    `server.py` and `discover.py` (0.68% duplication, 95.03% coverage).
+
 - OpenCode Go usage-limit responses (`GoUsageLimitError`, `Retry-After`)
   were capped at 1 hour and retried forever, so Codex sat on "thinking"
   across a multi-day reset. The shim now writes a `[codex-shim]` reasoning
