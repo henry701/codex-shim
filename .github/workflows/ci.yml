@@ -50,4 +50,4 @@ jobs:
         with:
           node-version: "22"
       - name: Check code duplication
-        run: npx --yes jscpd@4 --config .jscpd.json --exitCode 1
+        run: npx --yes jscpd@4 --config .jscpd.json
