@@ -181,6 +181,45 @@ def test_chatgpt_passthrough_upgrades_stale_desktop_client_identity(monkeypatch)
     assert merged["x-codex-beta-features"] == "memories"
 
 
+def test_chatgpt_passthrough_upgrades_stale_version_header_from_cached_daemon(monkeypatch):
+    """A stale managed app-server-daemon (0.166.0) sends ``version: 0.166.0`` which
+    makes ChatGPT reject ``gpt-6.3-astra`` (minimal_client_version 0.177.0) even
+    after User-Agent was upgraded.
+    """
+    from codex_shim.header_passthrough import chatgpt_passthrough_ws_upstream_headers
+
+    monkeypatch.setattr(
+        "codex_shim.header_passthrough.chatgpt_client_version_for_upstream",
+        lambda: "0.177.3",
+    )
+    merged = chatgpt_passthrough_ws_upstream_headers(
+        {
+            "user-agent": "codex-tui/0.166.0 (Arch Linux; x86_64)",
+            "originator": "codex-tui",
+            "Version": "0.166.0",
+        },
+        access_token="token",
+        account_id="acct",
+    )
+    assert merged["User-Agent"] == "codex_cli_rs/0.177.3"
+    assert "user-agent" not in merged
+    assert merged["originator"] == "codex_cli_rs"
+    assert merged["version"] == "0.177.3"
+    assert "Version" not in merged
+
+    # Even if User-Agent is already current, a stale version header still upgrades.
+    ver_only = chatgpt_passthrough_ws_upstream_headers(
+        {
+            "User-Agent": "codex_cli_rs/0.177.3",
+            "version": "0.166.0",
+        },
+        access_token="token",
+        account_id="acct",
+    )
+    assert ver_only["version"] == "0.177.3"
+    assert ver_only["User-Agent"] == "codex_cli_rs/0.177.3"
+
+
 def test_chatgpt_passthrough_keeps_current_client_identity(monkeypatch):
     monkeypatch.setattr(
         "codex_shim.header_passthrough.chatgpt_client_version_for_upstream",

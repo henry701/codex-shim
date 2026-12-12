@@ -400,28 +400,34 @@ def _codex_cli_version_in_user_agent(user_agent: str) -> str | None:
 
 
 def _upgrade_stale_chatgpt_client_identity(headers: dict[str, str]) -> None:
-    """Present the system CLI identity when Desktop still sends an older Codex.
+    """Present the system CLI identity when Desktop or a cached daemon lags.
 
-    ChatGPT rejects ``gpt-6-luna`` for a ChatGPT account when the forwarded
-    client is older than that model's ``minimal_client_version`` (0.155.0).
-    Desktop bundles its own ``codex`` and can lag ``/usr/bin/codex``.
+    ChatGPT rejects newer models (e.g. ``gpt-6.3-astra`` requires >= 0.177.0)
+    with ``model_not_in_accessible_catalog`` when either ``User-Agent`` or the
+    ``version`` header reports an older Codex build (such as a bundled Desktop
+    CLI or a stale ``~/.codex/packages/app-server-daemon`` binary).
     """
     system_version = chatgpt_client_version_for_upstream()
     if not system_version:
         return
-    ua_key = next((key for key in headers if key.lower() == "user-agent"), None)
-    if ua_key is None:
+    system_key = _version_key(system_version)
+    ua_raw = _header_value(headers, "user-agent")
+    ua_version = _codex_cli_version_in_user_agent(ua_raw) if ua_raw else None
+    ver_raw = _header_value(headers, "version")
+    ver_version = _codex_cli_version_in_user_agent(ver_raw) if ver_raw else None
+
+    ua_stale = ua_version is not None and _version_key(ua_version) < system_key
+    ver_stale = ver_version is not None and _version_key(ver_version) < system_key
+    if not ua_stale and not ver_stale:
         return
-    client_version = _codex_cli_version_in_user_agent(headers[ua_key])
-    if client_version is None:
-        return
-    if _version_key(client_version) >= _version_key(system_version):
-        return
-    headers["User-Agent"] = f"codex_cli_rs/{system_version}"
-    for key in list(headers):
-        if key.lower() == "originator":
-            headers.pop(key)
-    headers["originator"] = "codex_cli_rs"
+    if ua_stale or (ver_stale and ua_raw is not None):
+        _drop_header(headers, "user-agent")
+        headers["User-Agent"] = f"codex_cli_rs/{system_version}"
+        _drop_header(headers, "originator")
+        headers["originator"] = "codex_cli_rs"
+    if ver_raw is not None:
+        _drop_header(headers, "version")
+        headers["version"] = system_version
 
 
 def _header_value(headers: Mapping[str, str], name: str) -> str | None:

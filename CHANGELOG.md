@@ -55,6 +55,9 @@ and this project does not yet follow semantic versioning (pre-1.0).
     `response.interrupt`/`response.cancel` frames on closed lanes without
     emitting synthetic 400 errors.
 
+  - Upgraded stale `version` headers alongside `User-Agent`/`originator` when
+    a cached Codex `app-server-daemon` or bundled CLI lags `/usr/bin/codex`,
+    preventing `model_not_in_accessible_catalog` on `gpt-6.3-astra`.
   - Enforced strict CI quality gates in `.github/workflows/ci.yml`: added a
     parallel `dry` job running `jscpd@4` with `.jscpd.json` (`<= 1.0%`
     duplication, `minLines: 8`, `minTokens: 60`), kept `--cov-fail-under=95`
