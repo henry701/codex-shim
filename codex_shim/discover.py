@@ -121,6 +121,16 @@ NVIDIA_INTEGRATE_TEMPLATE = DiscoverTemplate(
     label_prefix="nvidia",
 )
 
+OPENCODE_GO_TEMPLATE = DiscoverTemplate(
+    kind="opencode_go",
+    base_url="https://opencode.ai/inference/go/openai/v1",
+    provider="generic-chat-completion-api",
+    slug_prefix="ocgo",
+    api_key="${OPENCODE_API_KEY}",
+    extra_headers={},
+    label_prefix="ocgo",
+)
+
 NOUS_PORTAL_TEMPLATE = DiscoverTemplate(
     kind="nous",
     base_url="https://inference-api.nousresearch.com/v1",
@@ -167,6 +177,7 @@ _MODELS_DEV_PROVIDERS_BY_KIND = {
     "openrouter": ("openrouter",),
     "nvidia_integrate": ("nvidia",),
     "nvidia": ("nvidia",),
+    "opencode_go": ("opencode",),
     "nous": ("openrouter",),
     "nous_portal": ("openrouter",),
 }
@@ -426,9 +437,10 @@ _BUILTIN_TEMPLATES: dict[str, DiscoverTemplate] = {
     "openrouter_free": OPENROUTER_FREE_TEMPLATE,
     "nvidia_integrate": NVIDIA_INTEGRATE_TEMPLATE,
     "nous": NOUS_PORTAL_TEMPLATE,
+    "opencode_go": OPENCODE_GO_TEMPLATE,
 }
 
-_BUILTIN_TEMPLATE_ORDER = ("zen", "zen_public", "openrouter_free", "nvidia_integrate", "nous")
+_BUILTIN_TEMPLATE_ORDER = ("zen", "zen_public", "opencode_go", "openrouter_free", "nvidia_integrate", "nous")
 
 
 def discover_enabled(settings_data: dict[str, Any] | None, kind: str, *, has_template: bool) -> bool:
@@ -448,6 +460,7 @@ def discover_enabled(settings_data: dict[str, Any] | None, kind: str, *, has_tem
             "openrouter_free": ("openrouter_free", "openrouter"),
             "nvidia_integrate": ("nvidia_integrate", "nvidia"),
             "nous": ("nous", "nous_portal", "nousresearch"),
+            "opencode_go": ("opencode_go", "go"),
         }
         keys = aliases.get(kind, (kind,))
         value = next((discover.get(key) for key in keys if key in discover), None)
@@ -564,13 +577,18 @@ def enrich_explicit_opencode_reasoning_efforts(
     return enriched if changed else models
 
 
+def _product_route_key(model: ShimModel) -> tuple[str, str]:
+    """Same model id on two products (Zen balance vs Go subscription) is two routes."""
+    return (model.base_url.rstrip("/").lower(), model.model)
+
+
 def merge_discovered_models(explicit: list[ShimModel], discovered: list[ShimModel]) -> list[ShimModel]:
-    explicit_models = {model.model for model in explicit}
-    explicit_slugs = {model.slug for model in explicit}
+    seen_routes = {_product_route_key(model) for model in explicit}
+    seen_slugs = {model.slug for model in explicit}
     merged = list(explicit)
     next_index = max((model.index for model in explicit), default=-1) + 1
     for model in discovered:
-        if model.model in explicit_models or model.slug in explicit_slugs:
+        if model.slug in seen_slugs or _product_route_key(model) in seen_routes:
             continue
         merged.append(
             ShimModel(
@@ -589,8 +607,8 @@ def merge_discovered_models(explicit: list[ShimModel], discovered: list[ShimMode
                 raw={"discovered": True, **model.raw},
             )
         )
-        explicit_models.add(model.model)
-        explicit_slugs.add(model.slug)
+        seen_routes.add(_product_route_key(model))
+        seen_slugs.add(model.slug)
         next_index += 1
     merged.sort(key=lambda model: model.slug.lower())
     return merged
@@ -1287,6 +1305,14 @@ def _discover_rows_for_template(template: DiscoverTemplate) -> list[str]:
         return fetch_openrouter_free_model_ids()
     if template.kind in {"nvidia", "nvidia_integrate"}:
         return fetch_nvidia_integrate_model_ids()
+    if template.kind == "opencode_go":
+        from .opencode_go import list_opencode_go_chat_model_ids
+
+        try:
+            return list_opencode_go_chat_model_ids(template.base_url, _opencode_go_api_key(template))
+        except RuntimeError as exc:
+            logger.warning("OpenCode Go discovery skipped: %s", exc)
+            return []
     if template.kind in {"nous", "nous_portal"}:
         return fetch_nous_portal_model_ids(
             api_key=_resolved_api_key(template.api_key) or resolve_nous_api_key()
@@ -1353,7 +1379,16 @@ def _api_key_for_discovered_model(model_id: str, template: DiscoverTemplate) -> 
         return KEYLESS_API_KEY
     if template.kind in {"nous", "nous_portal"}:
         return resolve_nous_api_key() or template.api_key
+    if template.kind == "opencode_go":
+        return _opencode_go_api_key(template)
     return template.api_key
+
+
+def _opencode_go_api_key(template: DiscoverTemplate) -> str:
+    primary = _resolved_api_key(template.api_key)
+    if primary:
+        return primary
+    return os.environ.get("OPENCODE_GO_API_KEY", "").strip()
 
 
 def _resolved_api_key(api_key: str) -> str:
@@ -1369,6 +1404,7 @@ def _enrich_builtin_template(template: DiscoverTemplate, explicit_models: list[S
         "openrouter_free": "openrouter.ai",
         "nvidia_integrate": "integrate.api.nvidia.com",
         "nous": "inference-api.nousresearch.com",
+        "opencode_go": "opencode.ai/inference/go",
     }.get(template.kind, "")
     if not needle:
         return template
@@ -1392,6 +1428,8 @@ def _template_has_credentials(template: DiscoverTemplate) -> bool:
         return True
     if template.kind in {"nous", "nous_portal"}:
         return bool(_resolved_api_key(template.api_key) or resolve_nous_api_key())
+    if template.kind == "opencode_go":
+        return bool(_opencode_go_api_key(template))
     return bool(_resolved_api_key(template.api_key))
 
 

@@ -9,6 +9,12 @@ and this project does not yet follow semantic versioning (pre-1.0).
 
 ### Fixed
 
+- OpenCode Go is discovered with the other providers (`ocgo-*` from live
+  `GET /models`, chat-capable ids only). The same model id on Zen pay-as-you-go
+  and Go subscription is two catalog routes. Saved `ocgo-*` rows are no longer
+  required and, when present, hide the discovered slug. Go chat requests send
+  `x-opencode-session`. A Go id that ends in `-free` is not treated as Zen free.
+
 - ChatGPT passthrough (Astra 6.3 / 6.2) is now maximally transparent so new
   upstream inference features and endpoints pass through without shim
   interference:

@@ -214,9 +214,36 @@ def is_opencode_free_route(route: Any) -> bool:
     if host != "opencode.ai" and not host.endswith(".opencode.ai"):
         return False
     path = parsed.path or ""
-    if path == "/zen/go" or path.startswith("/zen/go/"):
+    if _is_opencode_go_path(path):
         return False
     return model.endswith("-free") or model in _OPENCODE_FREE_MODELS
+
+
+def _is_opencode_go_path(path: str) -> bool:
+    normalized = path or ""
+    return "/go/" in normalized or normalized.rstrip("/").endswith("/go")
+
+
+def is_opencode_go_route(route: Any) -> bool:
+    """OpenCode Go subscription host. Distinct from Zen pay-as-you-go, including ``-free`` Go ids."""
+    parsed = urlparse(str(getattr(route, "base_url", "") or ""))
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if host != "opencode.ai" and not host.endswith(".opencode.ai"):
+        return False
+    return _is_opencode_go_path(parsed.path or "")
+
+
+def apply_opencode_go_session_headers(
+    headers: Mapping[str, str],
+    *,
+    session_signal: str,
+) -> dict[str, str]:
+    """Go chat 400s without ``x-opencode-session``. Keep the caller's API key."""
+    merged = dict(headers)
+    session = opencode_free_session_id(session_signal or "codex-shim")
+    merged["x-opencode-session"] = session
+    merged["x-opencode-session-id"] = session
+    return merged
 
 
 def opencode_free_inference_base(base_url: str) -> str:

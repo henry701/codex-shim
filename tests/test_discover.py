@@ -79,6 +79,57 @@ def test_merge_discovered_models_keeps_explicit_entries():
     assert [model.slug for model in merged] == ["zen-big-pickle", "zen-minimax-m2-5"]
 
 
+def test_merge_keeps_same_model_id_on_zen_and_go():
+    zen = ShimModel(
+        slug="zen-glm-5-3",
+        model="glm-5.3",
+        display_name="OpenCode Zen — GLM-5.3",
+        provider="generic-chat-completion-api",
+        base_url="https://opencode.ai/zen/v1",
+        api_key="zen",
+        raw={"discovered": True},
+    )
+    go = ShimModel(
+        slug="ocgo-glm-5-3",
+        model="glm-5.3",
+        display_name="OpenCode Go — GLM-5.3",
+        provider="generic-chat-completion-api",
+        base_url="https://opencode.ai/inference/go/openai/v1",
+        api_key="go",
+        raw={"discovered": True},
+    )
+    merged = merge_discovered_models([], [zen, go])
+    assert [model.slug for model in merged] == ["ocgo-glm-5-3", "zen-glm-5-3"]
+
+
+def test_discover_byok_emits_zen_and_go_for_the_same_model_id(monkeypatch):
+    monkeypatch.setenv("OPENCODE_API_KEY", "oc-test")
+    monkeypatch.setattr("codex_shim.discover.fetch_zen_paid_model_ids", lambda **_kwargs: ["glm-5.3"])
+    monkeypatch.setattr("codex_shim.discover.fetch_zen_public_model_ids", lambda: [])
+    monkeypatch.setattr("codex_shim.discover.fetch_models_dev_catalog", lambda: {})
+    monkeypatch.setattr(
+        "codex_shim.opencode_go.list_opencode_go_chat_model_ids",
+        lambda *_args, **_kwargs: ["glm-5.3"],
+    )
+    models = discover_byok_models(
+        [],
+        settings_data={
+            "discover": {
+                "zen": True,
+                "zen_public": False,
+                "opencode_go": True,
+                "openrouter_free": False,
+                "nvidia_integrate": False,
+                "nous": False,
+            }
+        },
+    )
+    by_slug = {model.slug: model for model in models}
+    assert by_slug["zen-glm-5-3"].base_url == "https://opencode.ai/zen/v1"
+    assert by_slug["ocgo-glm-5-3"].base_url == "https://opencode.ai/inference/go/openai/v1"
+    assert by_slug["zen-glm-5-3"].model == by_slug["ocgo-glm-5-3"].model == "glm-5.3"
+
+
 def test_merge_discovered_models_sorts_by_slug():
     explicit = [
         ShimModel(
@@ -152,6 +203,7 @@ def _ocgo_glm_go_model() -> ShimModel:
 _DISCOVERY_FLAGS_FOR_OC_TESTS = {
     "zen": True,
     "zen_public": False,
+    "opencode_go": False,
     "openrouter_free": False,
     "nvidia_integrate": False,
     "nous": False,

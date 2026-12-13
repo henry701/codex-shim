@@ -561,8 +561,16 @@ Useful model fields:
 
 ### OpenCode Go
 
-OpenCode Go adds and updates models over time. Refresh the local settings from
-the live OpenCode Go catalog instead of copying a hard-coded model list:
+OpenCode Go is a discovery provider, same as Zen. With `discover.opencode_go`
+left on (the default) and `OPENCODE_API_KEY` or `OPENCODE_GO_API_KEY` set,
+catalog publish reads `https://opencode.ai/inference/go/openai/v1/models` and
+lists the ids that accept chat. Those routes use the `ocgo-` prefix. Zen
+pay-as-you-go routes for the same model id stay `zen-`. The two are different
+products and both appear.
+
+Do not copy Go models into `models.json`. A saved `ocgo-*` row hides the
+discovered route with that slug. The optional command below still writes rows
+for a manual override:
 
 ```bash
 export OPENCODE_GO_API_KEY="..."
@@ -575,7 +583,10 @@ The refresh command calls `https://opencode.ai/zen/go/v1/models`, probes each
 model through both `/chat/completions` and `/messages`, and writes `ocgo-*`
 entries into `~/.codex-shim/models.json`. Models that work through chat
 completions are configured as `generic-chat-completion-api`; models that only
-work through Messages are configured as `anthropic`.
+work through Messages are configured as `anthropic`. Models no longer present
+in `/models` are removed. Context limits, display name, and base URL already
+set on a row that is still listed are kept. Discovery does not use this file:
+`sync-desktop` and the running server rebuild `ocgo-*` from the live Go list.
 
 Use `--settings` to write a different file, `--api-key-env` to use a different
 environment variable name, or `--prefer messages` if you want models that

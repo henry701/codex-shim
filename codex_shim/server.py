@@ -139,7 +139,9 @@ from .header_passthrough import (
     observe_upstream_response,
     openai_responses_ws_upstream_headers,
     apply_opencode_free_client_headers,
+    apply_opencode_go_session_headers,
     is_opencode_free_route,
+    is_opencode_go_route,
     openai_upstream_headers,
     opencode_free_inference_base,
     prepare_downstream_sse_response,
@@ -7121,18 +7123,20 @@ def _openai_headers(
         extra_headers=route.extra_headers,
         accept=accept,
     )
+    signal = _opencode_session_signal(request_headers)
+    if is_opencode_go_route(route):
+        return apply_opencode_go_session_headers(headers, session_signal=signal)
     if not is_opencode_free_route(route):
         return headers
-    signal = "codex-shim"
+    return apply_opencode_free_client_headers(headers, session_signal=signal)
+
+
+def _opencode_session_signal(request_headers: Mapping[str, str]) -> str:
     for name in ("session-id", "thread-id"):
         for key, value in request_headers.items():
             if key.lower() == name and str(value).strip():
-                signal = str(value).strip()
-                break
-        else:
-            continue
-        break
-    return apply_opencode_free_client_headers(headers, session_signal=signal)
+                return str(value).strip()
+    return "codex-shim"
 
 
 def _anthropic_headers(

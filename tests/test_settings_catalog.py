@@ -302,6 +302,147 @@ def test_write_opencode_go_models_replaces_previous_generated_rows(monkeypatch, 
     assert [model.api_key for model in models] == ["k", "ocgo-secret"]
 
 
+def test_probe_chat_model_sends_opencode_session_header(monkeypatch):
+    captured: dict[str, object] = {}
+
+    def fake_request(method, url, headers, body=None, *, timeout=30.0):
+        captured["headers"] = headers
+        captured["url"] = url
+        return 200, {}
+
+    monkeypatch.setattr("codex_shim.opencode_go._request_json", fake_request)
+    from codex_shim.opencode_go import probe_chat_model
+
+    assert probe_chat_model("https://opencode.ai/inference/go/openai/v1", "key", "hy4") == 200
+    headers = captured["headers"]
+    assert isinstance(headers, dict)
+    assert str(headers["x-opencode-session"]).startswith("ses_")
+    assert headers["x-opencode-session-id"] == headers["x-opencode-session"]
+
+
+def test_write_opencode_go_models_prunes_local_catalog_rows_missing_from_live_list(monkeypatch, tmp_path):
+    monkeypatch.setenv("OPENCODE_API_KEY", "oc-live")
+    settings = tmp_path / "models.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {"model": "manual", "provider": "openai", "base_url": "http://manual/v1", "api_key": "k"},
+                    {
+                        "slug": "ocgo-beam-free",
+                        "model": "beam-free",
+                        "display_name": "OpenCode Go — Beam Free",
+                        "provider": "generic-chat-completion-api",
+                        "base_url": "https://opencode.ai/zen/go/v1",
+                        "api_key_env": "OPENCODE_API_KEY",
+                        "max_context_limit": 1048576,
+                        "generated_by": "local OpenCode Go catalog",
+                    },
+                    {
+                        "slug": "ocgo-glm-5-3",
+                        "model": "glm-5.3",
+                        "display_name": "OpenCode Go — GLM-5.3",
+                        "provider": "generic-chat-completion-api",
+                        "base_url": "https://opencode.ai/inference/go/openai/v1",
+                        "api_key_env": "OPENCODE_API_KEY",
+                        "max_context_limit": 1000000,
+                        "no_image_support": False,
+                        "generated_by": "local OpenCode Go catalog",
+                    },
+                ]
+            }
+        )
+    )
+    fresh = opencode_go_model_row(
+        "glm-5.3",
+        chat_status=200,
+        messages_status=404,
+        api_key_env="OPENCODE_GO_API_KEY",
+        base_url="https://opencode.ai/zen/go/v1",
+        prefer="chat",
+    )
+    added = opencode_go_model_row(
+        "hy4-flash",
+        chat_status=200,
+        messages_status=404,
+        api_key_env="OPENCODE_GO_API_KEY",
+        base_url="https://opencode.ai/zen/go/v1",
+        prefer="chat",
+    )
+
+    write_opencode_go_models(
+        settings,
+        [fresh, added],
+        listed_ids=["glm-5.3", "hy4-flash", "text-embedding-3-small"],
+    )
+
+    rows = json.loads(settings.read_text())["models"]
+    assert [row["model"] for row in rows] == ["manual", "glm-5.3", "hy4-flash"]
+    glm = rows[1]
+    assert glm["max_context_limit"] == 1000000
+    assert glm["base_url"] == "https://opencode.ai/inference/go/openai/v1"
+    assert glm["api_key_env"] == "OPENCODE_API_KEY"
+    assert glm["no_image_support"] is False
+    assert glm["display_name"] == "OpenCode Go — GLM-5.3"
+    assert rows[2]["slug"] == "ocgo-hy4-flash"
+
+
+def test_reconcile_opencode_go_settings_prunes_and_adds(monkeypatch, tmp_path):
+    from codex_shim.opencode_go import reconcile_opencode_go_settings
+
+    monkeypatch.setenv("OPENCODE_API_KEY", "oc-live")
+    settings = tmp_path / "models.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "slug": "ocgo-beam-free",
+                        "model": "beam-free",
+                        "display_name": "OpenCode Go — Beam Free",
+                        "provider": "generic-chat-completion-api",
+                        "base_url": "https://opencode.ai/inference/go/openai/v1",
+                        "api_key_env": "OPENCODE_API_KEY",
+                        "generated_by": "local OpenCode Go catalog",
+                    },
+                    {
+                        "slug": "ocgo-hy4",
+                        "model": "hy4",
+                        "display_name": "OpenCode Go — Hy4",
+                        "provider": "generic-chat-completion-api",
+                        "base_url": "https://opencode.ai/inference/go/openai/v1",
+                        "api_key_env": "OPENCODE_API_KEY",
+                        "max_context_limit": 1048576,
+                        "generated_by": "local OpenCode Go catalog",
+                    },
+                ]
+            }
+        )
+    )
+    monkeypatch.setattr(
+        "codex_shim.opencode_go.fetch_opencode_go_model_ids",
+        lambda *_args, **_kwargs: ["hy4", "hy4-flash", "text-embedding-3-small"],
+    )
+    monkeypatch.setattr(
+        "codex_shim.opencode_go.probe_chat_model",
+        lambda _base, _key, model, **_kwargs: 200 if model == "hy4-flash" else 400,
+    )
+    monkeypatch.setattr(
+        "codex_shim.opencode_go.probe_messages_model",
+        lambda *_args, **_kwargs: 400,
+    )
+
+    result = reconcile_opencode_go_settings(settings)
+
+    assert result is not None
+    rows = json.loads(settings.read_text())["models"]
+    assert [row["model"] for row in rows] == ["hy4", "hy4-flash"]
+    assert rows[0]["max_context_limit"] == 1048576
+    assert rows[1]["base_url"] == "https://opencode.ai/inference/go/openai/v1"
+    assert rows[1]["display_name"] == "OpenCode Go — Hy4 Flash"
+    assert rows[1]["api_key_env"] == "OPENCODE_API_KEY"
+
+
 def test_write_opencode_go_models_preserves_legacy_custom_models_key(monkeypatch, tmp_path):
     monkeypatch.setenv("OPENCODE_GO_API_KEY", "ocgo-secret")
     settings = tmp_path / "models.json"

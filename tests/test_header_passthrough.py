@@ -302,6 +302,20 @@ def test_openai_upstream_headers_public_keeps_desktop_referer():
     assert merged["X-Title"] == "Hermes Agent"
 
 
+def test_go_free_model_id_is_not_a_zen_free_route():
+    from types import SimpleNamespace
+
+    from codex_shim.header_passthrough import is_opencode_free_route, is_opencode_go_route
+
+    route = SimpleNamespace(
+        slug="ocgo-muse-ember-1-1-free",
+        model="muse-ember-1.1-free",
+        base_url="https://opencode.ai/inference/go/openai/v1",
+    )
+    assert is_opencode_go_route(route)
+    assert not is_opencode_free_route(route)
+
+
 def test_opencode_free_headers_replace_desktop_identity():
     from types import SimpleNamespace
 
