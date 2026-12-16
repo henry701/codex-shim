@@ -263,12 +263,27 @@ def test_opencode_go_helpers(monkeypatch, tmp_path):
 
     monkeypatch.setenv("OPENCODE_API_KEY", "secret")
     monkeypatch.setattr("codex_shim.opencode_go.fetch_opencode_go_model_ids", lambda *a, **k: ["good", "bad"])
-    monkeypatch.setattr("codex_shim.opencode_go.probe_chat_model", lambda *a, **k: 200 if a[2] == "good" else 500)
-    monkeypatch.setattr("codex_shim.opencode_go.probe_messages_model", lambda *a, **k: 500)
+    probes = {"n": 0}
+
+    def chat(*args, **kwargs):
+        probes["n"] += 1
+        return 200 if args[2] == "good" else 500
+
+    def messages(*args, **kwargs):
+        probes["n"] += 1
+        return 500
+
+    monkeypatch.setattr("codex_shim.opencode_go.probe_chat_model", chat)
+    monkeypatch.setattr("codex_shim.opencode_go.probe_messages_model", messages)
     monkeypatch.setattr("codex_shim.opencode_go.write_opencode_go_models", lambda *a, **k: None)
-    result = refresh_opencode_go_settings(tmp_path / "models.json", api_key_env="OPENCODE_API_KEY")
+    listed = refresh_opencode_go_settings(tmp_path / "models.json", api_key_env="OPENCODE_API_KEY")
+    assert [row["model"] for row in listed.models] == ["good", "bad"]
+    assert listed.skipped == []
+    assert probes["n"] == 0
+    result = refresh_opencode_go_settings(tmp_path / "models.json", api_key_env="OPENCODE_API_KEY", probe=True)
     assert [row["model"] for row in result.models] == ["good"]
     assert result.skipped[0][0] == "bad"
+    assert probes["n"] == 4
 
 
 def test_opencode_go_request_json_urlerror(monkeypatch):

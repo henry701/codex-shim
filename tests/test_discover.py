@@ -130,6 +130,75 @@ def test_discover_byok_emits_zen_and_go_for_the_same_model_id(monkeypatch):
     assert by_slug["zen-glm-5-3"].model == by_slug["ocgo-glm-5-3"].model == "glm-5.3"
 
 
+def test_catalog_inference_probes_are_off_unless_requested(monkeypatch):
+    from codex_shim.discover import catalog_inference_probes_enabled
+
+    monkeypatch.delenv("CODEX_SHIM_CATALOG_PROBE", raising=False)
+    assert catalog_inference_probes_enabled(None) is False
+    assert catalog_inference_probes_enabled({"discover": {"opencode_go": True}}) is False
+    assert catalog_inference_probes_enabled({"discover": {"probe_inference": True}}) is True
+    monkeypatch.setenv("CODEX_SHIM_CATALOG_PROBE", "1")
+    assert catalog_inference_probes_enabled(None) is True
+    monkeypatch.setenv("CODEX_SHIM_CATALOG_PROBE", "off")
+    assert catalog_inference_probes_enabled({"discover": {"probe_inference": True}}) is False
+
+
+def test_go_discovery_lists_models_without_a_completion(monkeypatch):
+    from codex_shim.opencode_go import clear_opencode_go_chat_cache, list_opencode_go_chat_model_ids
+
+    clear_opencode_go_chat_cache()
+    monkeypatch.setattr(
+        "codex_shim.opencode_go.fetch_opencode_go_model_ids",
+        lambda *_args, **_kwargs: ["glm-5.3", "text-embedding-3-small"],
+    )
+
+    def forbid(*_args, **_kwargs):
+        raise AssertionError("catalog listing sent an inference request")
+
+    monkeypatch.setattr("codex_shim.opencode_go.probe_chat_model", forbid)
+    assert list_opencode_go_chat_model_ids("https://opencode.ai/inference/go/openai/v1", "key") == [
+        "glm-5.3",
+        "text-embedding-3-small",
+    ]
+
+    monkeypatch.setattr(
+        "codex_shim.opencode_go.probe_chat_model",
+        lambda *_args, **_kwargs: 200 if _args[2] == "glm-5.3" else 400,
+    )
+    clear_opencode_go_chat_cache()
+    assert list_opencode_go_chat_model_ids(
+        "https://opencode.ai/inference/go/openai/v1",
+        "key",
+        probe=True,
+    ) == ["glm-5.3"]
+
+
+def test_discover_passes_probe_flag_from_settings(monkeypatch):
+    monkeypatch.setenv("OPENCODE_API_KEY", "oc-test")
+    monkeypatch.delenv("CODEX_SHIM_CATALOG_PROBE", raising=False)
+    seen: dict[str, bool] = {}
+
+    def fake(*_args, **kwargs):
+        seen["probe"] = kwargs["probe"]
+        return ["glm-5.3"]
+
+    monkeypatch.setattr("codex_shim.opencode_go.list_opencode_go_chat_model_ids", fake)
+    discover_byok_models(
+        [],
+        settings_data={
+            "discover": {
+                "zen": False,
+                "zen_public": False,
+                "opencode_go": True,
+                "openrouter_free": False,
+                "nvidia_integrate": False,
+                "nous": False,
+            }
+        },
+    )
+    assert seen["probe"] is False
+
+
 def test_merge_discovered_models_sorts_by_slug():
     explicit = [
         ShimModel(

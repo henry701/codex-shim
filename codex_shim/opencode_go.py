@@ -48,6 +48,7 @@ def refresh_opencode_go_settings(
     base_url: str = OPENCODE_GO_BASE_URL,
     prefer: str = "chat",
     timeout: float = 30.0,
+    probe: bool = False,
 ) -> OpenCodeGoRefreshResult:
     api_key = os.environ.get(api_key_env, "").strip()
     if not api_key:
@@ -58,8 +59,13 @@ def refresh_opencode_go_settings(
     generated: list[dict[str, Any]] = []
     skipped: list[tuple[str, int, int]] = []
     for model_id in model_ids:
-        chat_status = probe_chat_model(base_url, api_key, model_id, timeout=timeout)
-        messages_status = probe_messages_model(base_url, api_key, model_id, timeout=timeout)
+        chat_status, messages_status = _endpoint_statuses(
+            base_url,
+            api_key,
+            model_id,
+            timeout=timeout,
+            probe=probe,
+        )
         row = opencode_go_model_row(
             model_id,
             chat_status=chat_status,
@@ -82,11 +88,12 @@ def reconcile_opencode_go_settings(
     *,
     prefer: str = "chat",
     timeout: float = 30.0,
+    probe: bool = False,
 ) -> OpenCodeGoRefreshResult | None:
-    """Drop Go rows missing from live /models and probe only models not already configured.
+    """Drop Go rows missing from live /models and add models not already configured.
 
-    ``sync-desktop`` and the serve-time catalog refresh call this. A full
-    ``opencode-go refresh`` still probes every listed model. An empty or
+    Missing models are written as chat routes. ``probe=True`` sends a completion
+    and a Messages request first and skips ids that answer neither. An empty or
     unreachable catalog leaves the settings file untouched.
     """
     api_key_env, api_key = _resolve_opencode_go_api_key()
@@ -107,15 +114,20 @@ def reconcile_opencode_go_settings(
     em_dash = any("—" in str(row.get("display_name") or "") for row in managed)
     generated: list[dict[str, Any]] = []
     skipped: list[tuple[str, int, int]] = []
-    # sync-desktop runs under the shim unit's 180s start timeout. Stop probing
-    # and let the next pass add whatever is left rather than blocking startup.
+    # A probed reconcile can outlast the shim unit's start timeout. Stop and
+    # let the next pass add whatever is left rather than blocking startup.
     probe_deadline = time.monotonic() + 60.0
     for model_id in missing:
-        if time.monotonic() > probe_deadline:
+        if probe and time.monotonic() > probe_deadline:
             logger.warning("OpenCode Go reconcile stopped probing after 60s; remaining models wait for the next pass")
             break
-        chat_status = probe_chat_model(base_url, api_key, model_id, timeout=timeout)
-        messages_status = probe_messages_model(base_url, api_key, model_id, timeout=timeout)
+        chat_status, messages_status = _endpoint_statuses(
+            base_url,
+            api_key,
+            model_id,
+            timeout=timeout,
+            probe=probe,
+        )
         row = opencode_go_model_row(
             model_id,
             chat_status=chat_status,
@@ -174,16 +186,20 @@ def list_opencode_go_chat_model_ids(
     *,
     timeout: float = 12.0,
     probe_workers: int = 8,
+    probe: bool = False,
 ) -> list[str]:
-    """Ids from live ``/models`` that accept ``/chat/completions``.
+    """Ids from live ``GET /models``.
 
-    Embeddings and other non-chat ids are listed by Go and then 400. Probe
-    results are cached so a later catalog republish in this process does not
-    re-probe the whole set. Probes run concurrently so startup stays inside
-    the sync-desktop time budget.
+    ``probe`` sends a one-token chat completion per id and keeps only HTTP 2xx.
+    That spends provider usage on every cold process, so catalog publish leaves
+    it off. Embeddings and models the key does not include stay listed until a
+    real request fails, or until ``probe=True``. Probe results are cached so a
+    later republish in this process does not re-probe the whole set.
     """
     root = base_url.rstrip("/")
     model_ids = fetch_opencode_go_model_ids(root, api_key, timeout=timeout)
+    if not probe:
+        return model_ids
     listed = set(model_ids)
     now = time.monotonic()
     for key in list(_chat_ok_cache):
@@ -212,6 +228,23 @@ def list_opencode_go_chat_model_ids(
             if ok:
                 accepted.append(model_id)
     return accepted
+
+
+def _endpoint_statuses(
+    base_url: str,
+    api_key: str,
+    model_id: str,
+    *,
+    timeout: float,
+    probe: bool,
+) -> tuple[int, int]:
+    """Chat and Messages status codes. Without ``probe``, assume chat works."""
+    if not probe:
+        return 200, 0
+    return (
+        probe_chat_model(base_url, api_key, model_id, timeout=timeout),
+        probe_messages_model(base_url, api_key, model_id, timeout=timeout),
+    )
 
 
 def _go_probe_session_headers() -> dict[str, str]:

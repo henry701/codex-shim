@@ -443,6 +443,28 @@ _BUILTIN_TEMPLATES: dict[str, DiscoverTemplate] = {
 _BUILTIN_TEMPLATE_ORDER = ("zen", "zen_public", "opencode_go", "openrouter_free", "nvidia_integrate", "nous")
 
 
+_PROBE_ON = frozenset({"1", "true", "yes", "on"})
+_PROBE_OFF = frozenset({"0", "false", "no", "off"})
+
+
+def catalog_inference_probes_enabled(settings_data: dict[str, Any] | None) -> bool:
+    """Whether catalog publish may POST a completion before listing a model.
+
+    Off unless ``discover.probe_inference`` is true. ``CODEX_SHIM_CATALOG_PROBE``
+    set to ``1``/``true``/``yes``/``on`` forces it on, and ``0``/``false``/``no``/``off``
+    forces it off.
+    """
+    env = os.environ.get("CODEX_SHIM_CATALOG_PROBE", "").strip().lower()
+    if env in _PROBE_ON:
+        return True
+    if env in _PROBE_OFF:
+        return False
+    discover = settings_data.get("discover") if isinstance(settings_data, dict) else None
+    if isinstance(discover, dict) and "probe_inference" in discover:
+        return bool(discover["probe_inference"])
+    return False
+
+
 def discover_enabled(settings_data: dict[str, Any] | None, kind: str, *, has_template: bool) -> bool:
     if not has_template and kind not in _BUILTIN_TEMPLATES:
         return False
@@ -514,7 +536,7 @@ def discover_remote_byok_models(
             continue
         if not _template_has_credentials(template):
             continue
-        rows = _discover_rows_for_template(template)
+        rows = _discover_rows_for_template(template, settings_data=settings_data)
         discovered.extend(_rows_to_shim_models(rows, template))
     return merge_discovered_models(explicit_models, discovered)
 
@@ -1296,7 +1318,11 @@ def discover_opencode_cli_ids(prefix: str) -> list[str]:
     return [line[len(needle) :] for line in list_opencode_cli_models() if line.startswith(needle)]
 
 
-def _discover_rows_for_template(template: DiscoverTemplate) -> list[str]:
+def _discover_rows_for_template(
+    template: DiscoverTemplate,
+    *,
+    settings_data: dict[str, Any] | None = None,
+) -> list[str]:
     if template.kind == "zen_public":
         return fetch_zen_public_model_ids()
     if template.kind == "zen":
@@ -1309,7 +1335,11 @@ def _discover_rows_for_template(template: DiscoverTemplate) -> list[str]:
         from .opencode_go import list_opencode_go_chat_model_ids
 
         try:
-            return list_opencode_go_chat_model_ids(template.base_url, _opencode_go_api_key(template))
+            return list_opencode_go_chat_model_ids(
+                template.base_url,
+                _opencode_go_api_key(template),
+                probe=catalog_inference_probes_enabled(settings_data),
+            )
         except RuntimeError as exc:
             logger.warning("OpenCode Go discovery skipped: %s", exc)
             return []

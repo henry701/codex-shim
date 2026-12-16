@@ -191,6 +191,11 @@ def main(argv: list[str] | None = None) -> int:
     refresh_parser.add_argument("--base-url", default=OPENCODE_GO_BASE_URL)
     refresh_parser.add_argument("--prefer", choices=["chat", "messages"], default="chat")
     refresh_parser.add_argument("--timeout", type=float, default=30.0)
+    refresh_parser.add_argument(
+        "--probe",
+        action="store_true",
+        help="Send a one-token completion and a Messages request before writing each model. Off by default; this spends provider usage.",
+    )
 
     model_parser = sub.add_parser("model", help="List or set the active shim model in Codex config.")
     model_sub = model_parser.add_subparsers(dest="model_command", required=True)
@@ -271,7 +276,14 @@ def main(argv: list[str] | None = None) -> int:
         return quota_main(argv)
     if args.command == "opencode-go":
         if args.opencode_go_command == "refresh":
-            return refresh_opencode_go(args.settings, args.api_key_env, args.base_url, args.prefer, args.timeout)
+            return refresh_opencode_go(
+                args.settings,
+                args.api_key_env,
+                args.base_url,
+                args.prefer,
+                args.timeout,
+                probe=args.probe,
+            )
     if args.command == "model":
         if args.model_command == "list":
             return list_models(args.settings)
@@ -946,7 +958,17 @@ def discover_models(settings_path: Path, *, refresh: bool = False) -> int:
     return 0
 
 
-def refresh_opencode_go(settings_path: Path, api_key_env: str, base_url: str, prefer: str, timeout: float) -> int:
+def refresh_opencode_go(
+    settings_path: Path,
+    api_key_env: str,
+    base_url: str,
+    prefer: str,
+    timeout: float,
+    *,
+    probe: bool = False,
+) -> int:
+    if prefer == "messages" and not probe:
+        print("--prefer messages applies only with --probe; writing chat routes.", file=sys.stderr)
     print(f"Refreshing OpenCode Go models from {base_url}...")
     try:
         result = refresh_opencode_go_settings(
@@ -955,6 +977,7 @@ def refresh_opencode_go(settings_path: Path, api_key_env: str, base_url: str, pr
             base_url=base_url,
             prefer=prefer,
             timeout=timeout,
+            probe=probe,
         )
     except RuntimeError as exc:
         print(str(exc), file=sys.stderr)

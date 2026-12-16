@@ -432,7 +432,7 @@ def test_reconcile_opencode_go_settings_prunes_and_adds(monkeypatch, tmp_path):
         lambda *_args, **_kwargs: 400,
     )
 
-    result = reconcile_opencode_go_settings(settings)
+    result = reconcile_opencode_go_settings(settings, probe=True)
 
     assert result is not None
     rows = json.loads(settings.read_text())["models"]
@@ -441,6 +441,33 @@ def test_reconcile_opencode_go_settings_prunes_and_adds(monkeypatch, tmp_path):
     assert rows[1]["base_url"] == "https://opencode.ai/inference/go/openai/v1"
     assert rows[1]["display_name"] == "OpenCode Go — Hy4 Flash"
     assert rows[1]["api_key_env"] == "OPENCODE_API_KEY"
+
+
+def test_reconcile_opencode_go_settings_lists_without_probing(monkeypatch, tmp_path):
+    from codex_shim.opencode_go import reconcile_opencode_go_settings
+
+    monkeypatch.setenv("OPENCODE_API_KEY", "oc-live")
+    settings = tmp_path / "models.json"
+    settings.write_text(json.dumps({"models": []}))
+    monkeypatch.setattr(
+        "codex_shim.opencode_go.fetch_opencode_go_model_ids",
+        lambda *_args, **_kwargs: ["hy4", "text-embedding-3-small"],
+    )
+
+    def forbid(*_args, **_kwargs):
+        raise AssertionError("reconcile sent an inference request")
+
+    monkeypatch.setattr("codex_shim.opencode_go.probe_chat_model", forbid)
+    monkeypatch.setattr("codex_shim.opencode_go.probe_messages_model", forbid)
+
+    result = reconcile_opencode_go_settings(settings)
+
+    assert result is not None
+    assert [row["model"] for row in json.loads(settings.read_text())["models"]] == [
+        "hy4",
+        "text-embedding-3-small",
+    ]
+    assert all(row["provider"] == "generic-chat-completion-api" for row in json.loads(settings.read_text())["models"])
 
 
 def test_write_opencode_go_models_preserves_legacy_custom_models_key(monkeypatch, tmp_path):
@@ -486,10 +513,30 @@ def test_refresh_opencode_go_cli_writes_discovered_models(monkeypatch, tmp_path,
     monkeypatch.setattr(cli, "DESKTOP_CATALOG_PATH", codex_home / "custom_model_catalog.json")
     monkeypatch.setenv("OPENCODE_GO_API_KEY", "ocgo-secret")
     monkeypatch.setattr("codex_shim.opencode_go.fetch_opencode_go_model_ids", lambda *_args, **_kwargs: ["glm-5.1", "qwen3.7-max"])
-    monkeypatch.setattr("codex_shim.opencode_go.probe_chat_model", lambda _base, _key, model, **_kwargs: 401 if model == "qwen3.7-max" else 200)
-    monkeypatch.setattr("codex_shim.opencode_go.probe_messages_model", lambda _base, _key, _model, **_kwargs: 200)
+
+    probes = {"n": 0}
+
+    def chat(_base, _key, model, **_kwargs):
+        probes["n"] += 1
+        return 401 if model == "qwen3.7-max" else 200
+
+    def messages(_base, _key, _model, **_kwargs):
+        probes["n"] += 1
+        return 200
+
+    monkeypatch.setattr("codex_shim.opencode_go.probe_chat_model", chat)
+    monkeypatch.setattr("codex_shim.opencode_go.probe_messages_model", messages)
 
     assert cli.main(["--settings", str(settings), "opencode-go", "refresh"]) == 0
+    assert probes["n"] == 0
+    listed = ModelSettings(settings).load()
+    assert [(model.slug, model.provider) for model in listed] == [
+        ("ocgo-glm-5-1", "generic-chat-completion-api"),
+        ("ocgo-qwen3-7-max", "generic-chat-completion-api"),
+    ]
+
+    assert cli.main(["--settings", str(settings), "opencode-go", "refresh", "--probe"]) == 0
+    assert probes["n"] == 4
 
     out = capsys.readouterr().out
     assert "Refreshed 2 OpenCode Go models" in out

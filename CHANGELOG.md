@@ -10,9 +10,9 @@ and this project does not yet follow semantic versioning (pre-1.0).
 ### Fixed
 
 - OpenCode Go is discovered with the other providers (`ocgo-*` from live
-  `GET /models`, chat-capable ids only). The same model id on Zen pay-as-you-go
-  and Go subscription is two catalog routes. Saved `ocgo-*` rows are no longer
-  required and, when present, hide the discovered slug. Go chat requests send
+  `GET /models`). The same model id on Zen pay-as-you-go and Go subscription
+  is two catalog routes. Saved `ocgo-*` rows are no longer required and, when
+  present, hide the discovered slug. Go chat requests send
   `x-opencode-session`. A Go id that ends in `-free` is not treated as Zen free.
 
 - ChatGPT passthrough (Astra 6.3 / 6.2) is now maximally transparent so new
@@ -90,6 +90,13 @@ and this project does not yet follow semantic versioning (pre-1.0).
   `opencode-local-llama` too (already 32768 there).
 
 ### Changed
+
+- Catalog publish does not send an inference request before listing a model.
+  OpenCode Go, Zen, OpenRouter, NVIDIA, and Nous listings are `GET /models`,
+  models.dev, or `opencode models`. A one-token Go chat probe is opt-in:
+  `discover.probe_inference: true` or `CODEX_SHIM_CATALOG_PROBE=1`.
+  `opencode-go refresh` writes every listed id as chat unless `--probe` is
+  passed. Local server checks stay `GET /health`, `/v1/models`, and `/props`.
 
 - Local llama.cpp routes are live. The shim probes `local_servers.endpoints`
   (default `http://127.0.0.1:28000/v1` and `:28100/v1`) and lists a route only
