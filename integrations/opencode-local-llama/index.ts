@@ -177,7 +177,7 @@ export function toModelInfo(served: ServedModel): ModelInfo {
     cost: [],
     status: "active",
     enabled: true,
-    limit: { context, output: Math.min(DEFAULT_OUTPUT_LIMIT, context) },
+    limit: { context, output: context },
   }
 }
 

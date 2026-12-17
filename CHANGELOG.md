@@ -86,10 +86,14 @@ and this project does not yet follow semantic versioning (pre-1.0).
   The output limit is now the model's own `max_output_tokens` from the picker
   row, else from the Desktop catalog entry, else the shared
   `DEFAULT_OUTPUT_LIMIT` (32768), never more than the context. The constant
-  lives in `integrations/opencode-plugin-kit/` and is used by
-  `opencode-local-llama` too (already 32768 there).
+  lives in `integrations/opencode-plugin-kit/`. The local llama plugin does
+  not use it as an output cap; its output limit is the served context.
 
 ### Changed
+
+- Live llama routes do not get a default output limit. The shim leaves
+  `max_output_tokens` unset unless the settings row sets one. The OpenCode
+  local plugin sets the output limit to the served context.
 
 - Catalog publish does not send an inference request before listing a model.
   OpenCode Go, Zen, OpenRouter, NVIDIA, and Nous listings are `GET /models`,

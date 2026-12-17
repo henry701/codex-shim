@@ -692,6 +692,11 @@ Each live endpoint yields:
   renders `reasoning_content` / thinking. The selected effort is forwarded as
   Chat Completions `reasoning_effort`;
 - image input from `/props` `modalities.vision`.
+  The route does not set an output limit. A `catalog_context` override for
+  the slug still replaces the window; leave that override off when the
+  socket's `n_ctx` should be the picker value. The socket starter answers
+  these GETs without starting the GPU, so the route stays listed while the
+  backend is idle.
 
 Explicit `models` rows on a local/private base URL behave the same way: they
 are probed, refreshed while up and hidden while down. An explicit row's

@@ -369,6 +369,7 @@ def _route_for_served(template: ShimModel, snapshot: LocalServerSnapshot, served
         display_name=local_display_name(served.model_id),
         index=index,
         max_context_limit=served.max_context_limit or template.max_context_limit,
+        max_output_tokens=template.max_output_tokens,
         no_image_support=(not snapshot.vision) if snapshot.vision is not None else template.no_image_support,
         supports_reasoning_summaries=snapshot.reasoning.supported or template.supports_reasoning_summaries,
         raw=raw,

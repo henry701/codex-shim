@@ -108,7 +108,7 @@ describe("probing a fake llama-server", () => {
       settings: { baseURL: server.baseURL },
       compatibility: { reasoningField: "reasoning_content" },
       capabilities: { tools: true, input: ["text"], output: ["text"] },
-      limit: { context: 92160, output: 32768 },
+      limit: { context: 92160, output: 92160 },
     })
     expect(model?.variants).toEqual(INKLING_EFFORTS.map((effort) => ({ id: effort, settings: { reasoningEffort: effort } })))
   })

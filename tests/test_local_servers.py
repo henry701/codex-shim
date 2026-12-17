@@ -212,6 +212,17 @@ def test_probe_cache_reuses_results_within_ttl():
 # --- catalog resolution -----------------------------------------------------
 
 
+def test_catalog_entry_uses_endpoint_context_and_reasoning():
+    from codex_shim.catalog import catalog_entry
+
+    with FakeLlamaServer() as server:
+        [route] = apply_local_servers([], _settings(server.base_url))
+    entry = catalog_entry(route)
+    assert entry["context_window"] == 92160
+    assert entry["max_context_window"] == 92160
+    assert [level["effort"] for level in entry["supported_reasoning_levels"]] == INKLING_EFFORTS
+
+
 def test_auto_endpoint_listed_only_while_server_is_up():
     with FakeLlamaServer() as server:
         settings_data = _settings(server.base_url, closed_port_url())
@@ -223,6 +234,7 @@ def test_auto_endpoint_listed_only_while_server_is_up():
         assert route.supports_reasoning_summaries is True
         assert route.no_image_support is True
         assert route.raw["reasoning_efforts"] == INKLING_EFFORTS
+        assert route.max_output_tokens is None
         assert chat_reasoning_efforts(route) == tuple(INKLING_EFFORTS)
         server.state.health_status = 503
         assert apply_local_servers([], settings_data) == []
